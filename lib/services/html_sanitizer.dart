@@ -34,6 +34,18 @@ const _forbiddenTags = {
 /// die met inhoud en al verwijderen gaf een lege mail.
 const _unwrapTags = {'form', 'button', 'fieldset', 'label'};
 
+const _tableElements = {'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th'};
+
+/// Haalt `display:` weg van tabel-elementen (behalve `display:none`).
+/// Veel mailtemplates zetten `display:block` op een <td>; de HTML-renderer
+/// laat zo'n cel dan helemaal weg, waardoor de hele mail leeg bleef.
+String _stripTableDisplay(String css) => css
+    .replaceAllMapped(
+      RegExp(r'(^|;)\s*display\s*:\s*([^;]*)', caseSensitive: false),
+      (m) => m.group(2)!.trim().toLowerCase().startsWith('none') ? m.group(0)! : m.group(1)!,
+    )
+    .replaceFirst(RegExp(r'^[;\s]+'), '');
+
 /// Attributen die externe verzoeken kunnen doen of code uitvoeren.
 const _forbiddenAttrs = {
   'ping', 'background', 'srcset', 'lowsrc', 'dynsrc', 'longdesc', 'poster',
@@ -169,7 +181,9 @@ SanitizedHtml sanitizeEmailHtml(String input, {bool allowRemoteImages = false}) 
       } else if (name == 'style') {
         final stripped = _stripCssUrls(value);
         if (stripped != value) trackers++;
-        attrs[key] = stripped;
+        attrs[key] = _tableElements.contains(el.localName)
+            ? _stripTableDisplay(stripped)
+            : stripped;
       } else if ((name == 'href' || name == 'src') &&
           RegExp(r'^\s*(javascript|vbscript|data:text/html)', caseSensitive: false)
               .hasMatch(value)) {

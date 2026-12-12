@@ -106,4 +106,14 @@ void main() {
     final r = sanitizeEmailHtml('<table bgcolor="#f4f4f4"><tr><td><script>x</script></td></tr></table>');
     expect(r.hasContent, isFalse);
   });
+
+  test('display wordt van tabelcellen gehaald, behalve display:none', () {
+    final r = sanitizeEmailHtml('<table><tr>'
+        '<td style="display: block; width: 580px">A</td>'
+        '<td style="display:none">B</td>'
+        '</tr></table><div style="display:block">C</div>');
+    expect(r.html, contains('style="width: 580px"'));
+    expect(r.html, contains('display:none'));
+    expect(r.html, contains('<div style="display:block">'));
+  });
 }
