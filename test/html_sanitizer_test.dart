@@ -89,4 +89,21 @@ void main() {
     expect(h, contains('href="mailto:info@a.nl"'));
     expect(h, contains('&lt;b&gt;'));
   });
+
+  test('inhoud binnen <form>/<button> blijft staan', () {
+    final r = sanitizeEmailHtml('<form action="https://x.nl"><table><tr><td>Klik om in te loggen'
+        '<button onclick="x()">Inloggen</button><input type="submit"></td></tr></table></form>');
+    expect(r.html, contains('Klik om in te loggen'));
+    expect(r.html, contains('Inloggen'));
+    expect(r.html, isNot(contains('<form')));
+    expect(r.html, isNot(contains('<button')));
+    expect(r.html, isNot(contains('<input')));
+    expect(r.html, isNot(contains('onclick')));
+    expect(r.hasContent, isTrue);
+  });
+
+  test('hasContent is false als er niets zichtbaars overblijft', () {
+    final r = sanitizeEmailHtml('<table bgcolor="#f4f4f4"><tr><td><script>x</script></td></tr></table>');
+    expect(r.hasContent, isFalse);
+  });
 }

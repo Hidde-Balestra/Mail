@@ -1,6 +1,10 @@
+import 'dart:io';
+
 import 'package:enough_mail/enough_mail.dart' hide MailAccount, ServerConfig;
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../models/mail_account.dart';
 import '../services/mail_service.dart';
@@ -49,6 +53,58 @@ class _MessageScreenState extends State<MessageScreen> {
     } catch (e) {
       if (mounted) setState(() => _error = describeMailError(e));
     }
+  }
+
+  /// fetchId van de bijlage die nu geopend wordt.
+  String? _opening;
+
+  /// Slaat de bijlage op in een tijdelijke map en opent hem met een app
+  /// op het toestel (PDF-lezer, galerij, ...).
+  Future<void> _openAttachment(ContentInfo info) async {
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _opening = info.fetchId);
+    try {
+      final part = _message!.getPart(info.fetchId);
+      final data = part?.decodeContentBinary();
+      if (data == null) {
+        messenger.showSnackBar(
+            const SnackBar(content: Text('Bijlage kon niet worden gelezen')));
+        return;
+      }
+      final tmp = await getTemporaryDirectory();
+      // Per bericht een eigen map, zodat bijlagen met dezelfde naam niet botsen.
+      final dir = Directory(
+          '${tmp.path}${Platform.pathSeparator}bijlagen${Platform.pathSeparator}'
+          '${widget.header.uid ?? 0}_${info.fetchId.replaceAll('.', '_')}');
+      await dir.create(recursive: true);
+      final file = File('${dir.path}${Platform.pathSeparator}${_safeFileName(info)}');
+      await file.writeAsBytes(data, flush: true);
+
+      final result = await OpenFilex.open(file.path,
+          type: info.contentType?.mediaType.text);
+      if (result.type != ResultType.done) {
+        messenger.showSnackBar(SnackBar(
+          content: Text(result.type == ResultType.noAppToOpen
+              ? 'Geen app gevonden om dit bestand te openen'
+              : 'Openen mislukt: ${result.message}'),
+        ));
+      }
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('Openen mislukt: $e')));
+    } finally {
+      if (mounted) setState(() => _opening = null);
+    }
+  }
+
+  /// Bestandsnaam zonder pad-tekens of andere ongeldige tekens.
+  static String _safeFileName(ContentInfo info) {
+    var name = (info.fileName ?? '').replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]'), '_').trim();
+    name = name.replaceAll(RegExp(r'^\.+'), '');
+    if (name.isEmpty) {
+      final sub = info.contentType?.mediaType.sub.name ?? 'bin';
+      name = 'bijlage.$sub';
+    }
+    return name;
   }
 
   bool get _hasTrash => widget.folders.any((f) => f.role == FolderRole.trash);
@@ -205,9 +261,15 @@ class _MessageScreenState extends State<MessageScreen> {
                 spacing: 8,
                 children: [
                   for (final info in _message!.findContentInfo())
-                    Chip(
-                      avatar: const Icon(Icons.attach_file, size: 16),
+                    ActionChip(
+                      avatar: _opening == info.fetchId
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.attach_file, size: 16),
                       label: Text(info.fileName ?? 'bijlage'),
+                      onPressed: _opening != null ? null : () => _openAttachment(info),
                     ),
                 ],
               ),

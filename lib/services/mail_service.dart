@@ -227,7 +227,15 @@ class MailService {
           if (box.isNotSelectable) continue;
           var unseen = 0;
           try {
-            unseen = (await c.statusMailbox(box, [StatusFlags.unseen])).messagesUnseen;
+            // Niet via STATUS: de parser van enough_mail herkent alleen
+            // antwoorden met de mapnaam tussen aanhalingstekens, waardoor bij
+            // o.a. Dovecot ("* STATUS INBOX (UNSEEN 3)") altijd 0 terugkwam.
+            // EXAMINE is alleen-lezen en verandert dus geen vlaggen.
+            final examined = await c.examineMailbox(box);
+            if (examined.messagesExists > 0) {
+              final result = await c.searchMessages(searchCriteria: 'UNSEEN');
+              unseen = result.matchingSequence?.length ?? 0;
+            }
           } catch (_) {}
           folders.add(MailFolder.fromMailbox(box, unseen: unseen));
         }

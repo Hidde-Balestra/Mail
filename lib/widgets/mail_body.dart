@@ -27,7 +27,8 @@ class _MailBodyState extends State<MailBody> {
   late final String? _plain = widget.message.decodeTextPlainPart();
   SanitizedHtml? _sanitized;
 
-  bool get _isHtml => _rawHtml != null && _rawHtml.trim().isNotEmpty;
+  /// Of de HTML-versie getoond wordt (anders platte tekst).
+  bool _isHtml = false;
 
   @override
   void initState() {
@@ -36,9 +37,24 @@ class _MailBodyState extends State<MailBody> {
   }
 
   void _sanitize() {
-    _sanitized = _isHtml
-        ? sanitizeEmailHtml(_rawHtml!, allowRemoteImages: _loadImages)
-        : SanitizedHtml(plainTextToHtml((_plain ?? '').trim()), 0, 0, 0);
+    final raw = _rawHtml;
+    final plain = (_plain ?? '').trim();
+    if (raw != null && raw.trim().isNotEmpty) {
+      final s = sanitizeEmailHtml(raw, allowRemoteImages: _loadImages);
+      // Blijft er na het opschonen niets zichtbaars over, toon dan de
+      // platte-tekstversie in plaats van een leeg vak.
+      if (s.hasContent || plain.isEmpty) {
+        _isHtml = true;
+        _sanitized = s;
+        return;
+      }
+      _isHtml = false;
+      _sanitized = SanitizedHtml(plainTextToHtml(plain), s.blockedImages,
+          s.removedTrackers, s.cleanedLinks);
+      return;
+    }
+    _isHtml = false;
+    _sanitized = SanitizedHtml(plainTextToHtml(plain), 0, 0, 0);
   }
 
   Future<bool> _onTapUrl(String url) async {

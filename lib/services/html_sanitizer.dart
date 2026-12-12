@@ -14,16 +14,25 @@ class SanitizedHtml {
   /// Aantal links waaruit tracking-parameters zijn verwijderd.
   final int cleanedLinks;
 
-  const SanitizedHtml(this.html, this.blockedImages, this.removedTrackers, this.cleanedLinks);
+  /// Of er na het opschonen nog zichtbare tekst of afbeeldingen over zijn.
+  final bool hasContent;
+
+  const SanitizedHtml(this.html, this.blockedImages, this.removedTrackers, this.cleanedLinks,
+      {this.hasContent = true});
 }
 
 /// Elementen die nooit in een mail thuishoren: actieve inhoud of externe bronnen.
 const _forbiddenTags = {
   'script', 'noscript', 'iframe', 'frame', 'frameset', 'object', 'embed',
-  'applet', 'form', 'input', 'button', 'select', 'textarea', 'link', 'meta',
+  'applet', 'input', 'select', 'textarea', 'link', 'meta',
   'base', 'audio', 'video', 'source', 'track', 'svg', 'math', 'portal',
   'title', 'head',
 };
+
+/// Elementen die zelf weg moeten, maar waarvan de inhoud blijft staan.
+/// Sommige (inlog)mails zetten de hele inhoud in een <form> of <button>;
+/// die met inhoud en al verwijderen gaf een lege mail.
+const _unwrapTags = {'form', 'button', 'fieldset', 'label'};
 
 /// Attributen die externe verzoeken kunnen doen of code uitvoeren.
 const _forbiddenAttrs = {
@@ -138,6 +147,17 @@ SanitizedHtml sanitizeEmailHtml(String input, {bool allowRemoteImages = false}) 
     }
   }
 
+  for (final tag in _unwrapTags) {
+    for (final el in doc.querySelectorAll(tag).toList()) {
+      final parent = el.parentNode;
+      if (parent == null) continue;
+      for (final child in el.nodes.toList()) {
+        parent.insertBefore(child, el);
+      }
+      el.remove();
+    }
+  }
+
   for (final el in doc.querySelectorAll('*')) {
     final attrs = el.attributes;
     for (final key in attrs.keys.toList()) {
@@ -188,7 +208,9 @@ SanitizedHtml sanitizeEmailHtml(String input, {bool allowRemoteImages = false}) 
   }
 
   final body = doc.body?.innerHtml ?? doc.outerHtml;
-  return SanitizedHtml(body, blocked, trackers, cleanedLinks);
+  final hasContent = (doc.body?.text ?? '').trim().isNotEmpty ||
+      doc.querySelectorAll('img').isNotEmpty;
+  return SanitizedHtml(body, blocked, trackers, cleanedLinks, hasContent: hasContent);
 }
 
 void _replaceWithAlt(Element img) {
