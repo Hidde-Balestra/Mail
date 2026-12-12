@@ -25,5 +25,8 @@ void main() {
         findsWidgets);
     expect(find.textContaining('This email has been sent from', findRichText: true),
         findsOneWidget);
+    // Tekstkolom moet het grootste deel van de breedte gebruiken (was ~30px).
+    expect(tester.getSize(find.textContaining('Klik op de knop', findRichText: true)).width,
+        greaterThan(250));
   });
 }

@@ -116,4 +116,19 @@ void main() {
     expect(r.html, contains('display:none'));
     expect(r.html, contains('<div style="display:block">'));
   });
+
+  test('opmaaktabellen worden blokken, gegevenstabellen blijven staan', () {
+    final layout = sanitizeEmailHtml('<table bgcolor="#eeeeee"><tr><td>&nbsp;</td>'
+        '<td width="580" style="width:580px; padding:40px">Inhoud</td><td> </td></tr></table>');
+    expect(layout.html, isNot(contains('<table')));
+    expect(layout.html, contains('background-color: #eeeeee'));
+    expect(layout.html, contains('padding: 12px'));
+    expect(layout.html, isNot(contains('580')));
+    expect(layout.html, contains('Inhoud'));
+
+    final data = sanitizeEmailHtml('<table><tr><td>Product</td><td>Prijs</td></tr>'
+        '<tr><td>Schoenen</td><td></td></tr></table>');
+    expect(data.html, contains('<table'));
+    expect(data.html, contains('<td></td>'));
+  });
 }

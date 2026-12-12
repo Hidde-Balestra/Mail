@@ -192,6 +192,8 @@ SanitizedHtml sanitizeEmailHtml(String input, {bool allowRemoteImages = false}) 
     }
   }
 
+  _linearizeLayoutTables(doc);
+
   for (final style in doc.querySelectorAll('style')) {
     style.text = _stripCssUrls(style.text);
   }
@@ -225,6 +227,90 @@ SanitizedHtml sanitizeEmailHtml(String input, {bool allowRemoteImages = false}) 
   final hasContent = (doc.body?.text ?? '').trim().isNotEmpty ||
       doc.querySelectorAll('img').isNotEmpty;
   return SanitizedHtml(body, blocked, trackers, cleanedLinks, hasContent: hasContent);
+}
+
+/// Directe rijen van een tabel (ook via thead/tbody/tfoot), zonder die van
+/// geneste tabellen.
+List<Element> _rowsOf(Element table) => [
+      for (final child in table.children)
+        if (child.localName == 'tr')
+          child
+        else if (const {'thead', 'tbody', 'tfoot'}.contains(child.localName))
+          ...child.children.where((r) => r.localName == 'tr'),
+    ];
+
+/// Cel zonder tekst of afbeelding: een opvulcel uit een mailtemplate.
+bool _isEmptyCell(Element cell) =>
+    cell.text.replaceAll(' ', '').trim().isEmpty &&
+    cell.querySelector('img') == null;
+
+/// Zet opmaaktabellen om in gewone blokken.
+///
+/// Mailtemplates bouwen hun layout met geneste tabellen en opvulcellen
+/// (`<td>&nbsp;</td>` | inhoud | `<td>&nbsp;</td>`). De HTML-renderer verdeelt
+/// de breedte daarvan slecht, zodat de tekst in een smalle kolom van een paar
+/// letters terechtkwam. Alleen tabellen waarin elke rij hooguit één cel met
+/// inhoud heeft worden omgezet; echte gegevenstabellen blijven staan.
+void _linearizeLayoutTables(Document doc) {
+  for (final table in doc.querySelectorAll('table').toList()) {
+    if (table.parentNode == null) continue;
+    final rows = _rowsOf(table);
+    final isLayout = rows.every((r) =>
+        r.children.where((c) => (c.localName == 'td' || c.localName == 'th') && !_isEmptyCell(c))
+            .length <= 1);
+    if (!isLayout) continue;
+
+    final block = _toDiv(table);
+    for (final row in rows) {
+      for (final cell in row.children.toList()) {
+        if (cell.localName != 'td' && cell.localName != 'th') continue;
+        if (_isEmptyCell(cell)) continue;
+        block.append(_toDiv(cell, keepChildren: true));
+      }
+    }
+    table.replaceWith(block);
+  }
+}
+
+/// Maakt een <div> met de stijl van [el]; vaste breedtes worden een maximum,
+/// zodat de inhoud op een smal scherm de beschikbare breedte gebruikt.
+Element _toDiv(Element el, {bool keepChildren = false}) {
+  final div = Element.tag('div');
+  final css = <String>[];
+  final bg = el.attributes['bgcolor'];
+  if (bg != null && bg.trim().isNotEmpty) css.add('background-color: ${bg.trim()}');
+  final align = el.attributes['align']?.toLowerCase();
+  if (align == 'center' || align == 'right' || align == 'left') css.add('text-align: $align');
+  final style = el.attributes['style'];
+  if (style != null) {
+    for (final decl in style.split(';')) {
+      final i = decl.indexOf(':');
+      if (i < 0) continue;
+      final prop = decl.substring(0, i).trim().toLowerCase();
+      var value = decl.substring(i + 1).trim();
+      if (prop == 'width' || prop == 'display' || prop == 'vertical-align' ||
+          prop == 'border-collapse' || prop.startsWith('mso-')) {
+        continue;
+      }
+      // Ruime opvulling stapelt zich in geneste blokken op; templates
+      // verkleinen die op mobiel zelf via een media-query die wij niet
+      // uitvoeren. Maximaal 12px houdt de tekstkolom breed genoeg.
+      if (prop.startsWith('padding')) {
+        value = value.replaceAllMapped(RegExp(r'(\d+(?:\.\d+)?)px'),
+            (m) => double.parse(m.group(1)!) > 12 ? '12px' : m.group(0)!);
+      }
+      css.add('$prop: $value');
+    }
+  }
+  if (css.isNotEmpty) div.attributes['style'] = css.join('; ');
+  final cls = el.attributes['class'];
+  if (cls != null) div.attributes['class'] = cls;
+  if (keepChildren) {
+    for (final n in el.nodes.toList()) {
+      div.append(n);
+    }
+  }
+  return div;
 }
 
 void _replaceWithAlt(Element img) {
