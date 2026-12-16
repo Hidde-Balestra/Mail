@@ -65,12 +65,16 @@ class MailAccount {
   final ServerConfig smtp;
   final ServerConfig? imap;
 
+  /// Handtekening onder nieuwe berichten en antwoorden (leeg = geen).
+  final String signature;
+
   const MailAccount({
     required this.id,
     required this.displayName,
     required this.email,
     required this.smtp,
     this.imap,
+    this.signature = '',
   });
 
   bool get canReceive => imap != null;
@@ -81,6 +85,7 @@ class MailAccount {
         email: email,
         smtp: smtp ?? this.smtp,
         imap: imap ?? this.imap,
+        signature: signature,
       );
 
   Map<String, dynamic> toJson() => {
@@ -89,6 +94,7 @@ class MailAccount {
         'email': email,
         'smtp': smtp.toJson(),
         if (imap != null) 'imap': imap!.toJson(),
+        if (signature.isNotEmpty) 'signature': signature,
       };
 
   factory MailAccount.fromJson(Map<String, dynamic> json) => MailAccount(
@@ -99,6 +105,7 @@ class MailAccount {
         imap: json['imap'] == null
             ? null
             : ServerConfig.fromJson(json['imap'] as Map<String, dynamic>),
+        signature: json['signature'] as String? ?? '',
       );
 }
 

@@ -15,14 +15,30 @@ class MailBody extends StatefulWidget {
   /// Wordt aangeroepen bij een tik op een mailto:-link.
   final void Function(String address) onMailto;
 
-  const MailBody({super.key, required this.message, required this.onMailto});
+  /// Externe afbeeldingen meteen laden (instelling of vertrouwde afzender).
+  final bool autoLoadImages;
+
+  /// Indien gezet: knop "Altijd voor deze afzender" in de privacybalk.
+  final VoidCallback? onTrustSender;
+
+  /// Schaal van de tekst (instelling "Lettergrootte").
+  final double textScale;
+
+  const MailBody({
+    super.key,
+    required this.message,
+    required this.onMailto,
+    this.autoLoadImages = false,
+    this.onTrustSender,
+    this.textScale = 1.0,
+  });
 
   @override
   State<MailBody> createState() => _MailBodyState();
 }
 
 class _MailBodyState extends State<MailBody> {
-  bool _loadImages = false;
+  late bool _loadImages = widget.autoLoadImages;
   late final String? _rawHtml = widget.message.decodeTextHtmlPart();
   late final String? _plain = widget.message.decodeTextPlainPart();
   SanitizedHtml? _sanitized;
@@ -132,8 +148,9 @@ class _MailBodyState extends State<MailBody> {
       renderMode: RenderMode.column,
       // HTML-mails gaan uit van een witte achtergrond; platte tekst volgt het thema.
       textStyle: _isHtml
-          ? const TextStyle(color: Colors.black87, fontSize: 15)
-          : theme.textTheme.bodyLarge,
+          ? TextStyle(color: Colors.black87, fontSize: 15 * widget.textScale)
+          : theme.textTheme.bodyLarge?.copyWith(
+              fontSize: (theme.textTheme.bodyLarge?.fontSize ?? 16) * widget.textScale),
       customStylesBuilder: (el) =>
           el.localName == 'a' && !_isHtml ? {'color': _hex(theme.colorScheme.primary)} : null,
       onErrorBuilder: (context, el, err) => const SizedBox.shrink(),
@@ -146,10 +163,13 @@ class _MailBodyState extends State<MailBody> {
           _PrivacyBanner(
             result: s,
             imagesLoaded: _loadImages,
-            onLoadImages: () => setState(() {
-              _loadImages = true;
-              _sanitize();
-            }),
+            onLoadImages: _enableImages,
+            onTrustSender: widget.onTrustSender == null
+                ? null
+                : () {
+                    widget.onTrustSender!();
+                    _enableImages();
+                  },
           ),
         if (_isHtml)
           ClipRRect(
@@ -166,6 +186,11 @@ class _MailBodyState extends State<MailBody> {
     );
   }
 
+  void _enableImages() => setState(() {
+        _loadImages = true;
+        _sanitize();
+      });
+
   static String _hex(Color c) =>
       '#${(c.toARGB32() & 0xFFFFFF).toRadixString(16).padLeft(6, '0')}';
 }
@@ -174,9 +199,14 @@ class _PrivacyBanner extends StatelessWidget {
   final SanitizedHtml result;
   final bool imagesLoaded;
   final VoidCallback onLoadImages;
+  final VoidCallback? onTrustSender;
 
-  const _PrivacyBanner(
-      {required this.result, required this.imagesLoaded, required this.onLoadImages});
+  const _PrivacyBanner({
+    required this.result,
+    required this.imagesLoaded,
+    required this.onLoadImages,
+    this.onTrustSender,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -199,8 +229,20 @@ class _PrivacyBanner extends StatelessWidget {
               child: Text(parts.join(' · '),
                   style: TextStyle(color: scheme.onSecondaryContainer, fontSize: 13)),
             ),
-            if (result.blockedImages > 0 && !imagesLoaded)
+            if (result.blockedImages > 0 && !imagesLoaded) ...[
               TextButton(onPressed: onLoadImages, child: const Text('Afbeeldingen laden')),
+              if (onTrustSender != null)
+                PopupMenuButton<void>(
+                  tooltip: 'Meer opties',
+                  icon: Icon(Icons.more_vert, color: scheme.onSecondaryContainer),
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      onTap: onTrustSender,
+                      child: const Text('Altijd laden van deze afzender'),
+                    ),
+                  ],
+                ),
+            ],
           ],
         ),
       ),

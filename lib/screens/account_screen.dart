@@ -52,6 +52,7 @@ class _AccountScreenState extends State<AccountScreen> {
   final _formKey = GlobalKey<FormState>();
   final _name = TextEditingController();
   final _email = TextEditingController();
+  final _signature = TextEditingController();
   final _smtp = _ServerFields(ConnectionSecurity.starttls, 587);
   final _imap = _ServerFields(ConnectionSecurity.ssl, 993);
   bool _useImap = false;
@@ -82,6 +83,7 @@ class _AccountScreenState extends State<AccountScreen> {
     if (e != null) {
       _name.text = e.displayName;
       _email.text = e.email;
+      _signature.text = e.signature;
       _smtp.load(e.smtp);
       if (e.imap != null) {
         _useImap = true;
@@ -99,6 +101,7 @@ class _AccountScreenState extends State<AccountScreen> {
   void dispose() {
     _name.dispose();
     _email.dispose();
+    _signature.dispose();
     _smtp.dispose();
     _imap.dispose();
     super.dispose();
@@ -122,6 +125,7 @@ class _AccountScreenState extends State<AccountScreen> {
       email: _email.text.trim(),
       smtp: smtp,
       imap: imap,
+      signature: _signature.text.trimRight(),
     );
   }
 
@@ -208,6 +212,18 @@ class _AccountScreenState extends State<AccountScreen> {
                 validator: (v) => v != null && _emailRe.hasMatch(v.trim())
                     ? null
                     : 'Ongeldig e-mailadres (bijv. naam@domein.nl)',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              key: const Key('signature'),
+              controller: _signature,
+              minLines: 2,
+              maxLines: 6,
+              decoration: const InputDecoration(
+                labelText: 'Handtekening (optioneel)',
+                hintText: 'Met vriendelijke groet,\nJan Jansen',
+                alignLabelWithHint: true,
               ),
             ),
             const SizedBox(height: 24),

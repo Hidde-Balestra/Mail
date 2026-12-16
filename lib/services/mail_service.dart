@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:enough_mail/enough_mail.dart' hide MailAccount, ServerConfig;
 
 import '../models/mail_account.dart';
+import 'compose_logic.dart';
+import 'new_mail.dart';
 
 /// TLS-certificaat van de server werd geweigerd.
 class CertificateProblem implements Exception {
@@ -131,23 +133,20 @@ class MailService {
     required String subject,
     required String body,
     MimeMessage? replyTo,
+    List<OutgoingAttachment> attachments = const [],
   }) async {
-    final name = account.displayName.trim();
-    final from = MailAddress(name.isEmpty ? null : name, account.email);
-    final builder = replyTo != null
-        ? MessageBuilder.prepareReplyToMessage(replyTo, from, replyAll: false)
-        : MessageBuilder();
     // Bcc bewust NIET in de headers: alleen in de SMTP-envelope hieronder.
     // Anders ziet elke ontvanger de Bcc-lijst, en dat staat ook verdacht.
-    builder
-      ..from = [from]
-      ..to = to.map((e) => MailAddress(null, e)).toList()
-      ..cc = cc.map((e) => MailAddress(null, e)).toList()
-      ..bcc = null
-      ..subject = subject
-      ..text = body;
-
-    final message = builder.buildMimeMessage();
+    final message = buildOutgoing(
+      account: account,
+      to: to,
+      cc: cc,
+      subject: subject,
+      body: body,
+      attachments: attachments,
+      inReplyTo: replyTo,
+    );
+    final from = message.from!.first;
     final client = await _connectSmtp(account);
     try {
       await client.sendMessage(
@@ -314,16 +313,115 @@ class MailService {
   Future<void> appendToSent(ServerConfig cfg, MimeMessage message) async {
     try {
       await _withImap(cfg, (c) async {
-        final boxes = await c.listMailboxes(recursive: true);
-        final sent = boxes
-            .where((b) => MailFolder.fromMailbox(b).role == FolderRole.sent)
-            .firstOrNull;
+        final sent = await _findRole(c, FolderRole.sent);
         if (sent == null) return;
         await c.appendMessage(message,
             targetMailbox: sent, flags: [MessageFlags.seen]);
       });
     } catch (_) {}
   }
+
+  Future<Mailbox?> _findRole(ImapClient c, FolderRole role) async {
+    final boxes = await c.listMailboxes(recursive: true);
+    return boxes.where((b) => MailFolder.fromMailbox(b).role == role).firstOrNull;
+  }
+
+  /// Markeert een bericht als gelezen of ongelezen.
+  Future<void> setSeen(ServerConfig cfg, String encodedPath, int uid, bool seen) =>
+      _withImap(cfg, (c) async {
+        await c.selectMailboxByPath(encodedPath);
+        final seq = MessageSequence.fromId(uid, isUid: true);
+        seen ? await c.uidMarkSeen(seq) : await c.uidMarkUnseen(seq);
+      });
+
+  /// Zet of verwijdert de ster (IMAP-vlag \Flagged).
+  Future<void> setFlagged(ServerConfig cfg, String encodedPath, int uid, bool flagged) =>
+      _withImap(cfg, (c) async {
+        await c.selectMailboxByPath(encodedPath);
+        final seq = MessageSequence.fromId(uid, isUid: true);
+        flagged ? await c.uidMarkFlagged(seq) : await c.uidMarkUnflagged(seq);
+      });
+
+  /// Zoekt op de server in afzender en onderwerp; geeft de nieuwste
+  /// [count] resultaten (alleen headers), nieuwste eerst.
+  Future<List<MimeMessage>> search(ServerConfig cfg, String encodedPath, String query,
+          {int count = 50}) =>
+      _withImap(cfg, (c) async {
+        final box = await c.selectMailboxByPath(encodedPath);
+        if (box.messagesExists == 0 || query.trim().isEmpty) return <MimeMessage>[];
+        final result = await c.uidSearchMessagesWithQuery(
+            SearchQueryBuilder.from(query.trim(), SearchQueryType.fromOrSubject));
+        final uids = result.matchingSequence?.toList() ?? const <int>[];
+        if (uids.isEmpty) return <MimeMessage>[];
+        final newest = (uids.toList()..sort()).reversed.take(count).toList();
+        final fetched = await c.uidFetchMessages(
+            MessageSequence.fromIds(newest, isUid: true), '(UID FLAGS ENVELOPE)');
+        return fetched.messages..sort((a, b) => (b.uid ?? 0).compareTo(a.uid ?? 0));
+      });
+
+  /// Slaat een concept op in de map Concepten. Een eerdere versie
+  /// ([replaceUid]) wordt daarna verwijderd. Gooit [StateError] zonder Concepten-map.
+  Future<void> saveDraft(ServerConfig cfg, MimeMessage message, {int? replaceUid}) =>
+      _withImap(cfg, (c) async {
+        final drafts = await _findRole(c, FolderRole.drafts);
+        if (drafts == null) throw StateError('Geen map Concepten op de server');
+        await c.appendMessage(message,
+            targetMailbox: drafts, flags: [MessageFlags.draft, MessageFlags.seen]);
+        if (replaceUid != null) {
+          await c.selectMailbox(drafts);
+          final seq = MessageSequence.fromId(replaceUid, isUid: true);
+          await c.uidMarkDeleted(seq);
+          await c.uidExpunge(seq);
+        }
+      });
+
+  /// Verwijdert een concept definitief (na versturen of opnieuw opslaan).
+  Future<void> deleteDraft(ServerConfig cfg, String encodedPath, int uid) =>
+      _withImap(cfg, (c) async {
+        await c.selectMailboxByPath(encodedPath);
+        final seq = MessageSequence.fromId(uid, isUid: true);
+        await c.uidMarkDeleted(seq);
+        await c.uidExpunge(seq);
+      });
+
+  /// Verplaatst naar de map Archief. Gooit [StateError] als die er niet is.
+  Future<void> archiveMessage(ServerConfig cfg, String encodedPath, int uid) async {
+    final archive = await _withImap(cfg, (c) => _findRole(c, FolderRole.archive));
+    if (archive == null) throw StateError('Geen map Archief op de server');
+    await moveMessage(cfg, encodedPath, uid, archive.encodedPath);
+  }
+
+  /// Controleert de inbox op ongelezen berichten die nieuwer zijn dan [previous].
+  Future<NewMailResult> checkInbox(ServerConfig cfg, InboxState? previous) =>
+      _withImap(cfg, (c) async {
+        final box = await c.selectInbox();
+        final validity = box.uidValidity ?? 0;
+        var highest = (box.uidNext ?? 1) - 1;
+        if (box.messagesExists == 0) {
+          return computeNewMail(
+              previous: previous, uidValidity: validity, highestUid: highest, unseen: []);
+        }
+        if (box.uidNext == null) {
+          final last = await c.fetchRecentMessages(messageCount: 1, criteria: '(UID)');
+          highest = last.messages.firstOrNull?.uid ?? 0;
+        }
+        var unseen = <MimeMessage>[];
+        if (previous != null && previous.uidValidity == validity && highest > previous.lastUid) {
+          final found = await c.uidSearchMessages(
+              searchCriteria: 'UID ${previous.lastUid + 1}:* UNSEEN');
+          final uids = (found.matchingSequence?.toList() ?? const <int>[])
+              .where((u) => u > previous.lastUid)
+              .toList();
+          if (uids.isNotEmpty) {
+            final fetched = await c.uidFetchMessages(
+                MessageSequence.fromIds(uids.take(20).toList(), isUid: true),
+                '(UID FLAGS ENVELOPE)');
+            unseen = fetched.messages;
+          }
+        }
+        return computeNewMail(
+            previous: previous, uidValidity: validity, highestUid: highest, unseen: unseen);
+      });
 
   Future<void> _safeLogout(ImapClient client) async {
     try {
@@ -352,6 +450,15 @@ class MailFolder {
     required this.role,
     this.unseen = 0,
   });
+
+  /// De inbox, zonder dat de mappenlijst van de server nodig is.
+  static const inbox = MailFolder(
+    encodedPath: 'INBOX',
+    path: 'INBOX',
+    name: 'INBOX',
+    separator: '/',
+    role: FolderRole.inbox,
+  );
 
   factory MailFolder.fromMailbox(Mailbox b, {int unseen = 0}) => MailFolder(
         encodedPath: b.encodedPath,

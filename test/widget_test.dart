@@ -1,6 +1,6 @@
 import 'package:enough_mail/enough_mail.dart' show Mailbox, MailboxFlag;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:mail_client/screens/message_screen.dart';
+import 'package:mail_client/services/compose_logic.dart';
 import 'package:mail_client/services/mail_service.dart';
 
 MailFolder folder(String path, {String sep = '.', List<MailboxFlag> flags = const []}) =>

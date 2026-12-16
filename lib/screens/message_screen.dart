@@ -7,9 +7,26 @@ import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/mail_account.dart';
+import '../services/compose_logic.dart';
 import '../services/mail_service.dart';
+import '../services/settings_controller.dart';
 import '../widgets/mail_body.dart';
 import 'compose_screen.dart';
+
+/// Wat het berichtscherm bij sluiten aan de lijst teruggeeft.
+enum MessageOutcome {
+  /// Niets veranderd dat herladen vereist.
+  none,
+
+  /// Vlaggen of map veranderd: lijst herladen.
+  changed,
+
+  /// Verwijderen (de lijst doet dat, met "Ongedaan maken").
+  delete,
+
+  /// Archiveren (idem).
+  archive,
+}
 
 /// Toont één bericht uit een IMAP-map.
 class MessageScreen extends StatefulWidget {
@@ -17,6 +34,7 @@ class MessageScreen extends StatefulWidget {
   final MailFolder folder;
   final List<MailFolder> folders;
   final MimeMessage header;
+  final MailService? service;
 
   const MessageScreen({
     super.key,
@@ -24,6 +42,7 @@ class MessageScreen extends StatefulWidget {
     required this.folder,
     required this.folders,
     required this.header,
+    this.service,
   });
 
   @override
@@ -33,6 +52,10 @@ class MessageScreen extends StatefulWidget {
 class _MessageScreenState extends State<MessageScreen> {
   MimeMessage? _message;
   String? _error;
+  late final MailService _service = widget.service ?? MailService();
+
+  /// Of er iets veranderd is waarvoor de lijst moet herladen.
+  bool _changed = false;
 
   @override
   void initState() {
@@ -47,8 +70,7 @@ class _MessageScreenState extends State<MessageScreen> {
       return;
     }
     try {
-      final m = await MailService()
-          .fetchFull(widget.account.imap!, widget.folder.encodedPath, uid);
+      final m = await _service.fetchFull(widget.account.imap!, widget.folder.encodedPath, uid);
       if (mounted) setState(() => _message = m);
     } catch (e) {
       if (mounted) setState(() => _error = describeMailError(e));
@@ -107,30 +129,23 @@ class _MessageScreenState extends State<MessageScreen> {
     return name;
   }
 
-  bool get _hasTrash => widget.folders.any((f) => f.role == FolderRole.trash);
+  bool get _hasArchive =>
+      widget.folders.any((f) => f.role == FolderRole.archive) &&
+      widget.folder.role != FolderRole.archive;
+
+  void _close(MessageOutcome outcome) => Navigator.pop(context, outcome);
 
   Future<void> _delete() async {
-    final permanent = widget.folder.role == FolderRole.trash || !_hasTrash;
-    if (permanent) {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (c) => AlertDialog(
-          title: const Text('Definitief verwijderen?'),
-          content: const Text('Het bericht wordt definitief van de server verwijderd.'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Annuleren')),
-            FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Verwijderen')),
-          ],
-        ),
-      );
+    if (_isPermanentDelete || SettingsScope.read(context).value.confirmDelete) {
+      final ok = await confirmDeleteDialog(context, permanent: _isPermanentDelete);
       if (ok != true || !mounted) return;
     }
-    await _run(
-      () => MailService().deleteMessage(
-          widget.account.imap!, widget.folder.encodedPath, widget.header.uid!),
-      permanent ? 'Bericht verwijderd' : 'Verplaatst naar Prullenbak',
-    );
+    _close(MessageOutcome.delete);
   }
+
+  bool get _isPermanentDelete =>
+      widget.folder.role == FolderRole.trash ||
+      !widget.folders.any((f) => f.role == FolderRole.trash);
 
   Future<void> _move() async {
     final targets =
@@ -163,10 +178,40 @@ class _MessageScreenState extends State<MessageScreen> {
     );
     if (target == null || !mounted) return;
     await _run(
-      () => MailService().moveMessage(widget.account.imap!, widget.folder.encodedPath,
+      () => _service.moveMessage(widget.account.imap!, widget.folder.encodedPath,
           widget.header.uid!, target.encodedPath),
       'Verplaatst naar ${target.displayName}',
     );
+  }
+
+  Future<void> _toggleFlag() async {
+    final flagged = !widget.header.isFlagged;
+    setState(() {
+      widget.header.isFlagged = flagged;
+      _message?.isFlagged = flagged;
+    });
+    try {
+      await _service.setFlagged(
+          widget.account.imap!, widget.folder.encodedPath, widget.header.uid!, flagged);
+      _changed = true;
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        widget.header.isFlagged = !flagged;
+        _message?.isFlagged = !flagged;
+      });
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(describeMailError(e))));
+    }
+  }
+
+  Future<void> _markUnread() async {
+    await _run(() async {
+      await _service.setSeen(
+          widget.account.imap!, widget.folder.encodedPath, widget.header.uid!, false);
+      widget.header.isSeen = false;
+      return null;
+    }, 'Gemarkeerd als ongelezen');
   }
 
   /// Voert een actie uit, toont feedback en sluit het scherm bij succes.
@@ -175,107 +220,180 @@ class _MessageScreenState extends State<MessageScreen> {
     try {
       await action();
       messenger.showSnackBar(SnackBar(content: Text(done)));
-      if (mounted) Navigator.pop(context, true);
+      if (mounted) _close(MessageOutcome.changed);
     } catch (e) {
       messenger.showSnackBar(SnackBar(content: Text(describeMailError(e))));
     }
+  }
+
+  Future<void> _compose(ComposeMode mode) async {
+    final sent = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ComposeScreen(
+          account: widget.account,
+          mode: mode,
+          original: _message,
+          draftPath: mode == ComposeMode.draft ? widget.folder.encodedPath : null,
+          draftUid: mode == ComposeMode.draft ? widget.header.uid : null,
+          service: widget.service,
+        ),
+      ),
+    );
+    // Een concept dat verstuurd of opnieuw opgeslagen is, staat niet meer op deze plek.
+    if (sent == true && mode == ComposeMode.draft && mounted) {
+      _close(MessageOutcome.changed);
+    }
+  }
+
+  /// Meer dan één andere ontvanger: dan is "Allen beantwoorden" zinvol.
+  bool get _canReplyAll {
+    final m = _message;
+    if (m == null) return false;
+    final me = widget.account.email.toLowerCase();
+    final others = {
+      ...?m.to?.map((a) => a.email.toLowerCase()),
+      ...?m.cc?.map((a) => a.email.toLowerCase()),
+    }..remove(me);
+    return others.length > 1 || (others.length == 1 && m.from?.firstOrNull?.email.toLowerCase() != me);
   }
 
   @override
   Widget build(BuildContext context) {
     final m = _message ?? widget.header;
     final date = m.decodeDate();
-    return Scaffold(
-      appBar: AppBar(
-        actions: [
-          IconButton(
-            tooltip: 'Beantwoorden',
-            icon: const Icon(Icons.reply),
-            onPressed: _message == null
-                ? null
-                : () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => ComposeScreen(
-                            account: widget.account, replyTo: _message),
-                      ),
-                    ),
-          ),
-          if (widget.folders.length > 1)
-            IconButton(
-              tooltip: 'Verplaatsen',
-              icon: const Icon(Icons.drive_file_move_outline),
-              onPressed: widget.header.uid == null ? null : _move,
-            ),
-          IconButton(
-            tooltip: 'Verwijderen',
-            icon: const Icon(Icons.delete_outline),
-            onPressed: _delete,
-          ),
-        ],
-      ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          SelectableText(m.decodeSubject() ?? '(geen onderwerp)',
-              style: Theme.of(context).textTheme.headlineSmall),
-          const SizedBox(height: 12),
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: CircleAvatar(child: Text(_initial(m))),
-            title: Text(m.from?.firstOrNull?.personalName ??
-                m.from?.firstOrNull?.email ??
-                'Onbekend'),
-            subtitle: Text([
-              m.from?.firstOrNull?.email ?? '',
-              if (m.to?.isNotEmpty ?? false)
-                'aan ${m.to!.map((a) => a.email).join(', ')}',
-            ].join('\n')),
-            trailing: date == null
-                ? null
-                : Text(DateFormat('d MMM yyyy\nHH:mm').format(date.toLocal()),
-                    textAlign: TextAlign.right),
-          ),
-          const Divider(),
-          if (_error != null)
-            Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error))
-          else if (_message == null)
-            const Padding(
-              padding: EdgeInsets.all(32),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else ...[
-            MailBody(
-              message: _message!,
-              onMailto: (address) => Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) =>
-                      ComposeScreen(account: widget.account, initialTo: address),
-                ),
+    final settings = SettingsScope.of(context).value;
+    final sender = m.from?.firstOrNull?.email;
+    final isDraft = widget.folder.role == FolderRole.drafts;
+    final ready = _message != null;
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _close(_changed ? MessageOutcome.changed : MessageOutcome.none);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          actions: [
+            if (isDraft)
+              IconButton(
+                tooltip: 'Concept bewerken',
+                icon: const Icon(Icons.edit),
+                onPressed: ready ? () => _compose(ComposeMode.draft) : null,
+              )
+            else ...[
+              IconButton(
+                tooltip: 'Beantwoorden',
+                icon: const Icon(Icons.reply),
+                onPressed: ready ? () => _compose(ComposeMode.reply) : null,
               ),
-            ),
-            if (_message!.findContentInfo().isNotEmpty) ...[
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 8,
-                children: [
-                  for (final info in _message!.findContentInfo())
-                    ActionChip(
-                      avatar: _opening == info.fetchId
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.attach_file, size: 16),
-                      label: Text(info.fileName ?? 'bijlage'),
-                      onPressed: _opening != null ? null : () => _openAttachment(info),
-                    ),
-                ],
+              if (_canReplyAll)
+                IconButton(
+                  tooltip: 'Allen beantwoorden',
+                  icon: const Icon(Icons.reply_all),
+                  onPressed: () => _compose(ComposeMode.replyAll),
+                ),
+              IconButton(
+                tooltip: 'Doorsturen',
+                icon: const Icon(Icons.forward),
+                onPressed: ready ? () => _compose(ComposeMode.forward) : null,
               ),
             ],
+            IconButton(
+              tooltip: m.isFlagged ? 'Ster verwijderen' : 'Ster toevoegen',
+              icon: Icon(m.isFlagged ? Icons.star : Icons.star_border,
+                  color: m.isFlagged ? Colors.amber : null),
+              onPressed: widget.header.uid == null ? null : _toggleFlag,
+            ),
+            IconButton(
+              tooltip: 'Verwijderen',
+              icon: const Icon(Icons.delete_outline),
+              onPressed: _delete,
+            ),
+            PopupMenuButton<String>(
+              tooltip: 'Meer',
+              onSelected: (v) => switch (v) {
+                'unread' => _markUnread(),
+                'move' => _move(),
+                'archive' => _close(MessageOutcome.archive),
+                _ => null,
+              },
+              itemBuilder: (_) => [
+                const PopupMenuItem(value: 'unread', child: Text('Markeren als ongelezen')),
+                if (_hasArchive) const PopupMenuItem(value: 'archive', child: Text('Archiveren')),
+                if (widget.folders.length > 1)
+                  const PopupMenuItem(value: 'move', child: Text('Verplaatsen...')),
+              ],
+            ),
           ],
-        ],
+        ),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            SelectableText(m.decodeSubject() ?? '(geen onderwerp)',
+                style: Theme.of(context).textTheme.headlineSmall),
+            const SizedBox(height: 12),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: CircleAvatar(child: Text(_initial(m))),
+              title: Text(m.from?.firstOrNull?.personalName ??
+                  m.from?.firstOrNull?.email ??
+                  'Onbekend'),
+              subtitle: Text([
+                m.from?.firstOrNull?.email ?? '',
+                if (m.to?.isNotEmpty ?? false) 'aan ${m.to!.map((a) => a.email).join(', ')}',
+                if (m.cc?.isNotEmpty ?? false) 'cc ${m.cc!.map((a) => a.email).join(', ')}',
+              ].join('\n')),
+              trailing: date == null
+                  ? null
+                  : Text(DateFormat('d MMM yyyy\nHH:mm').format(date.toLocal()),
+                      textAlign: TextAlign.right),
+            ),
+            const Divider(),
+            if (_error != null)
+              Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error))
+            else if (_message == null)
+              const Padding(
+                padding: EdgeInsets.all(32),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else ...[
+              MailBody(
+                message: _message!,
+                autoLoadImages: settings.shouldLoadImagesFrom(sender),
+                textScale: settings.mailTextScale,
+                onTrustSender: sender == null
+                    ? null
+                    : () => SettingsScope.read(context).trustSender(sender),
+                onMailto: (address) => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => ComposeScreen(
+                        account: widget.account, initialTo: address, service: widget.service),
+                  ),
+                ),
+              ),
+              if (_message!.findContentInfo().isNotEmpty) ...[
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final info in _message!.findContentInfo())
+                      ActionChip(
+                        avatar: _opening == info.fetchId
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2))
+                            : const Icon(Icons.attach_file, size: 16),
+                        label: Text(info.fileName ?? 'bijlage'),
+                        onPressed: _opening != null ? null : () => _openAttachment(info),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -286,18 +404,19 @@ class _MessageScreenState extends State<MessageScreen> {
   }
 }
 
-String htmlToText(String html) {
-  var s = html
-      .replaceAll(RegExp(r'<(script|style)[^>]*>[\s\S]*?</\1>', caseSensitive: false), '')
-      .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
-      .replaceAll(RegExp(r'</(p|div|tr|h\d|li)>', caseSensitive: false), '\n')
-      .replaceAll(RegExp(r'<[^>]+>'), '')
-      .replaceAll('&nbsp;', ' ')
-      .replaceAll('&amp;', '&')
-      .replaceAll('&lt;', '<')
-      .replaceAll('&gt;', '>')
-      .replaceAll('&quot;', '"')
-      .replaceAll('&#39;', "'");
-  s = s.replaceAll(RegExp(r'\n\s*\n\s*\n+'), '\n\n');
-  return s.trim();
-}
+/// Vraagt bevestiging voor verwijderen.
+Future<bool?> confirmDeleteDialog(BuildContext context, {bool permanent = false}) =>
+    showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(permanent ? 'Definitief verwijderen?' : 'Bericht verwijderen?'),
+        content: Text(permanent
+            ? 'Het bericht wordt definitief van de server verwijderd.'
+            : 'Het bericht wordt naar de Prullenbak verplaatst.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Annuleren')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Verwijderen')),
+        ],
+      ),
+    );
+
