@@ -46,6 +46,52 @@ String _stripTableDisplay(String css) => css
     )
     .replaceFirst(RegExp(r'^[;\s]+'), '');
 
+/// Pixelwaarden boven [max] worden [max] (bijv. "0 60px" → "0 12px").
+String _capPx(String value, double max) => value.replaceAllMapped(
+    RegExp(r'(\d+(?:\.\d+)?)px'),
+    (m) => double.parse(m.group(1)!) > max ? '${max.round()}px' : m.group(0)!);
+
+double? _pxValue(String v) {
+  final m = RegExp(r'^\s*(\d+(?:\.\d+)?)px\s*$').firstMatch(v);
+  return m == null ? null : double.parse(m.group(1)!);
+}
+
+/// Maakt inline-CSS geschikt voor een smal scherm. Templates doen dat zelf met
+/// media-queries, die de renderer niet uitvoert:
+/// - brede vaste breedtes worden een maximum,
+/// - grote marges/opvulling worden kleiner,
+/// - vaste hoogtes vervallen (die kapten tekst af zodra die moest teruglopen).
+/// Kleine hoogtes blijven, zodat verborgen tekst (`max-height:0`) verborgen blijft.
+String _relaxForMobile(String css, String? tag) {
+  if (tag == 'img') return css;
+  final out = <String>[];
+  var changed = false;
+  for (final decl in css.split(';')) {
+    final i = decl.indexOf(':');
+    if (i < 0) continue;
+    final prop = decl.substring(0, i).trim().toLowerCase();
+    var value = decl.substring(i + 1).trim();
+    final px = _pxValue(value);
+    if ((prop == 'height' || prop == 'max-height') && px != null && px > 40 ||
+        prop == 'min-width' && px != null && px > 320) {
+      changed = true;
+      continue;
+    }
+    if (prop == 'width' && px != null && px > 320 && !_tableElements.contains(tag)) {
+      out.add('max-width: $value');
+      changed = true;
+      continue;
+    }
+    if (prop.startsWith('padding') || prop.startsWith('margin')) {
+      final capped = _capPx(value, 16);
+      changed |= capped != value;
+      value = capped;
+    }
+    out.add('$prop: $value');
+  }
+  return changed ? out.join('; ') : css;
+}
+
 /// Attributen die externe verzoeken kunnen doen of code uitvoeren.
 const _forbiddenAttrs = {
   'ping', 'background', 'srcset', 'lowsrc', 'dynsrc', 'longdesc', 'poster',
@@ -181,9 +227,10 @@ SanitizedHtml sanitizeEmailHtml(String input, {bool allowRemoteImages = false}) 
       } else if (name == 'style') {
         final stripped = _stripCssUrls(value);
         if (stripped != value) trackers++;
+        final relaxed = _relaxForMobile(stripped, el.localName);
         attrs[key] = _tableElements.contains(el.localName)
-            ? _stripTableDisplay(stripped)
-            : stripped;
+            ? _stripTableDisplay(relaxed)
+            : relaxed;
       } else if ((name == 'href' || name == 'src') &&
           RegExp(r'^\s*(javascript|vbscript|data:text/html)', caseSensitive: false)
               .hasMatch(value)) {
@@ -244,20 +291,34 @@ bool _isEmptyCell(Element cell) =>
     cell.text.replaceAll(' ', '').trim().isEmpty &&
     cell.querySelector('img') == null;
 
-/// Zet opmaaktabellen om in gewone blokken.
+const _blockTags = 'img, table, p, div, h1, h2, h3, h4, h5, h6, ul, ol, blockquote';
+
+/// Cel met opmaakinhoud (afbeelding, kop, alinea, ...) of lange tekst. In een
+/// gegevenstabel staan korte waarden; in een nieuwsbrief zulke blokken.
+bool _isBlockCell(Element cell) =>
+    cell.querySelector(_blockTags) != null || cell.text.trim().length > 60;
+
+List<Element> _contentCells(Element row) => [
+      for (final c in row.children)
+        if ((c.localName == 'td' || c.localName == 'th') && !_isEmptyCell(c)) c,
+    ];
+
+/// Zet opmaaktabellen om in gewone blokken die onder elkaar staan.
 ///
 /// Mailtemplates bouwen hun layout met geneste tabellen en opvulcellen
-/// (`<td>&nbsp;</td>` | inhoud | `<td>&nbsp;</td>`). De HTML-renderer verdeelt
-/// de breedte daarvan slecht, zodat de tekst in een smalle kolom van een paar
-/// letters terechtkwam. Alleen tabellen waarin elke rij hooguit één cel met
-/// inhoud heeft worden omgezet; echte gegevenstabellen blijven staan.
+/// (`<td>&nbsp;</td>` | inhoud | `<td>&nbsp;</td>`) en zetten kolommen naast
+/// elkaar (foto | kop). Op een telefoon stapelen ze die zelf via een
+/// media-query, die de renderer niet uitvoert: dan bleef de tekst in een
+/// smalle kolom van een paar letters staan. Omgezet worden tabellen waarin elke
+/// rij hooguit één cel met inhoud heeft, of waarin een cel opmaakinhoud bevat.
+/// Echte gegevenstabellen (alleen korte waarden in de cellen) blijven staan.
 void _linearizeLayoutTables(Document doc) {
   for (final table in doc.querySelectorAll('table').toList()) {
     if (table.parentNode == null) continue;
     final rows = _rowsOf(table);
-    final isLayout = rows.every((r) =>
-        r.children.where((c) => (c.localName == 'td' || c.localName == 'th') && !_isEmptyCell(c))
-            .length <= 1);
+    final cells = rows.map(_contentCells).toList();
+    final isLayout = cells.every((c) => c.length <= 1) ||
+        cells.any((row) => row.length > 1 && row.any(_isBlockCell));
     if (!isLayout) continue;
 
     final block = _toDiv(table);
@@ -288,17 +349,13 @@ Element _toDiv(Element el, {bool keepChildren = false}) {
       if (i < 0) continue;
       final prop = decl.substring(0, i).trim().toLowerCase();
       var value = decl.substring(i + 1).trim();
-      if (prop == 'width' || prop == 'display' || prop == 'vertical-align' ||
-          prop == 'border-collapse' || prop.startsWith('mso-')) {
+      // Vaste hoogtes van cellen horen bij de brede layout; gestapeld kapten
+      // ze de tekst af.
+      if (prop == 'width' || prop == 'height' || prop == 'display' ||
+          prop == 'vertical-align' || prop == 'border-collapse' || prop.startsWith('mso-')) {
         continue;
       }
-      // Ruime opvulling stapelt zich in geneste blokken op; templates
-      // verkleinen die op mobiel zelf via een media-query die wij niet
-      // uitvoeren. Maximaal 12px houdt de tekstkolom breed genoeg.
-      if (prop.startsWith('padding')) {
-        value = value.replaceAllMapped(RegExp(r'(\d+(?:\.\d+)?)px'),
-            (m) => double.parse(m.group(1)!) > 12 ? '12px' : m.group(0)!);
-      }
+      if (prop.startsWith('padding')) value = _capPx(value, 12);
       css.add('$prop: $value');
     }
   }

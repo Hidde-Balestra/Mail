@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mail_client/services/html_sanitizer.dart';
 
 void main() {
+  mobileLayoutTests();
   group('cleanUrl', () {
     test('verwijdert tracking-parameters, behoudt de rest', () {
       expect(
@@ -130,5 +131,47 @@ void main() {
         '<tr><td>Schoenen</td><td></td></tr></table>');
     expect(data.html, contains('<table'));
     expect(data.html, contains('<td></td>'));
+  });
+}
+
+void mobileLayoutTests() {
+  group('mobiele layout', () {
+    test('foto | kop naast elkaar wordt onder elkaar gezet', () {
+      final s = sanitizeEmailHtml('<table><tr>'
+          '<td width="200"><img src="data:image/png;base64,AA" alt="x"></td>'
+          '<td width="360"><h3>Europese vissers verliezen terrein</h3></td>'
+          '</tr></table>');
+      expect(s.html, isNot(contains('<table')));
+      expect(s.html, contains('<h3>Europese vissers verliezen terrein</h3>'));
+    });
+
+    test('gegevenstabel met korte waarden blijft een tabel', () {
+      final s = sanitizeEmailHtml('<table><tr><td>Schoenen</td><td>€ 59,95</td></tr>'
+          '<tr><td>Verzending</td><td>€ 4,95</td></tr></table>');
+      expect(s.html, contains('<table'));
+    });
+
+    test('vaste hoogtes, brede breedtes en grote opvulling worden versoepeld', () {
+      final s = sanitizeEmailHtml('<div style="width:640px;min-width:640px;padding:40px 120px">'
+          'Tekst</div><p style="height:120px;overflow:hidden;margin:0 0 30px">Kop</p>');
+      expect(s.html, contains('max-width: 640px'));
+      expect(s.html, isNot(contains('min-width')));
+      expect(s.html, contains('padding: 16px 16px'));
+      expect(s.html, isNot(contains('height: 120px')));
+      expect(s.html, contains('margin: 0 0 16px'));
+    });
+
+    test('verborgen preheader blijft verborgen', () {
+      final s = sanitizeEmailHtml(
+          '<div style="display:none;max-height:0;overflow:hidden">Preheader</div><p>Inhoud</p>');
+      expect(s.html, contains('style="display:none;max-height:0;overflow:hidden"'));
+    });
+
+    test('afbeeldingen houden hun eigen afmetingen', () {
+      final s = sanitizeEmailHtml(
+          '<img src="https://cdn.nl/a.jpg" style="width:600px;height:300px">',
+          allowRemoteImages: true);
+      expect(s.html, contains('width:600px;height:300px'));
+    });
   });
 }
