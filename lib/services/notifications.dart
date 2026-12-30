@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 
 import 'account_store.dart';
+import 'attachment_cache.dart';
 import 'mail_service.dart';
 import 'new_mail.dart';
 import 'settings_controller.dart';
@@ -70,6 +71,7 @@ class MailNotifications {
 
   /// Eén controle: per account nieuwe ongelezen inbox-berichten melden.
   static Future<void> checkAll({MailService? service, AccountStore? store}) async {
+    await AttachmentCache.clear(olderThan: const Duration(hours: 1));
     final settings = await SettingsController.read();
     if (!settings.notifications) return;
     final prefs = await SharedPreferences.getInstance();
@@ -82,11 +84,20 @@ class MailNotifications {
     for (final a in accounts) {
       final imap = a.imap;
       if (imap == null) continue;
+      if (settings.mutedAccounts.contains(a.id)) {
+        // Beginpunt vergeten: na weer aanzetten geen meldingen voor alles van
+        // de tussenliggende periode.
+        states.remove(a.id);
+        continue;
+      }
       try {
         final result = await mail.checkInbox(imap, InboxState.fromJson(states[a.id]));
         states[a.id] = result.state.toJson();
-        if (result.fresh.isEmpty) continue;
-        final (title, body) = notificationText(a.email, result.fresh);
+        final fresh = result.fresh
+            .where((m) => !settings.isSenderMuted(m.from?.firstOrNull?.email))
+            .toList();
+        if (fresh.isEmpty) continue;
+        final (title, body) = notificationText(a.email, fresh);
         await _plugin.show(
           id: a.id.hashCode & 0x7fffffff,
           title: title,

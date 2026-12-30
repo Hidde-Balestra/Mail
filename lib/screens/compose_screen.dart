@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:enough_mail/enough_mail.dart' hide MailAccount, ServerConfig;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -6,16 +8,23 @@ import '../models/mail_account.dart';
 import '../services/account_store.dart';
 import '../services/compose_logic.dart';
 import '../services/mail_service.dart';
+import '../services/pgp_service.dart';
+import '../services/photo_metadata.dart';
+import '../services/settings_controller.dart';
 import 'account_screen.dart';
+import 'pgp_screen.dart';
 
 /// Kiest bestanden om bij te voegen (vervangbaar in tests).
 typedef AttachmentPicker = Future<List<OutgoingAttachment>> Function();
 
 Future<List<OutgoingAttachment>> _pickWithFilePicker() async {
   final files = await FilePicker.pickFiles(dialogTitle: 'Bijlage toevoegen');
-  return [
+  final result = [
     for (final f in files) OutgoingAttachment.fromFile(f.name, await f.readAsBytes()),
   ];
+  // Op Android maakt de bestandskiezer kopieën in de cache; die zijn nu overbodig.
+  if (files.isNotEmpty) await FilePicker.clearTemporaryFiles().catchError((_) {});
+  return result;
 }
 
 class ComposeScreen extends StatefulWidget {
@@ -36,6 +45,11 @@ class ComposeScreen extends StatefulWidget {
   final MailService? service;
   final AccountStore? store;
   final AttachmentPicker pickAttachments;
+  final PgpService? pgp;
+
+  /// Of [original] versleuteld was: dan versleutelen we ook dit bericht, anders
+  /// zou het citaat alsnog leesbaar verstuurd worden.
+  final bool encrypted;
 
   const ComposeScreen({
     super.key,
@@ -48,6 +62,8 @@ class ComposeScreen extends StatefulWidget {
     this.service,
     this.store,
     this.pickAttachments = _pickWithFilePicker,
+    this.pgp,
+    this.encrypted = false,
   });
 
   @override
@@ -75,6 +91,10 @@ class _ComposeScreenState extends State<ComposeScreen> {
   late MailAccount _account = widget.account;
   late final MailService _service = widget.service ?? MailService();
   late final AccountStore _store = widget.store ?? AccountStore();
+  late final PgpService _pgp = widget.pgp ?? PgpService();
+  late bool _encrypt = widget.encrypted;
+  PgpOwnKey? _ownKey;
+  Map<String, PgpKeyInfo> _contactKeys = {};
 
   bool get _isReply => widget.mode == ComposeMode.reply || widget.mode == ComposeMode.replyAll;
 
@@ -103,8 +123,114 @@ class _ComposeScreenState extends State<ComposeScreen> {
     _subject.text = _initial.subject;
     _body.text = _initial.body;
     _body.selection = const TextSelection.collapsed(offset: 0);
-    _attachments.addAll(_initial.attachments);
+    _attachments.addAll(_cleanPhotos(_initial.attachments));
     _showCc = _initial.cc.isNotEmpty || _initial.bcc.isNotEmpty;
+    _loadKeys();
+  }
+
+  Future<void> _loadKeys() async {
+    try {
+      final own = await _pgp.ownKey(_account.id);
+      final contacts = await _pgp.contacts();
+      if (!mounted) return;
+      setState(() {
+        _ownKey = own;
+        _contactKeys = contacts;
+      });
+    } catch (_) {
+      // Zonder sleutels werkt gewoon versturen nog steeds.
+    }
+  }
+
+  List<String> get _missingKeys => [
+        for (final r in {..._split(_to.text), ..._split(_cc.text)})
+          if (r.toLowerCase() != _account.email.toLowerCase() &&
+              !_contactKeys.containsKey(r.toLowerCase()))
+            r,
+      ];
+
+  /// Haalt metadata uit foto's (volgens de instelling) en waarschuwt als dat
+  /// voor een bestand niet kan.
+  List<OutgoingAttachment> _cleanPhotos(List<OutgoingAttachment> list) {
+    if (!SettingsScope.read(context).value.stripPhotoMetadata) return list;
+    final unsupported = <String>[];
+    final result = [
+      for (final a in list)
+        () {
+          final (data, status) = stripPhotoMetadata(a.name, a.data);
+          if (status == PhotoResult.unsupported) unsupported.add(a.name);
+          return status == PhotoResult.cleaned
+              ? OutgoingAttachment(name: a.name, mediaType: a.mediaType, data: data)
+              : a;
+        }(),
+    ];
+    if (unsupported.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Let op: uit ${unsupported.join(', ')} kan de app de metadata '
+              '(zoals locatie) niet verwijderen.'),
+          duration: const Duration(seconds: 8),
+        ));
+      });
+    }
+    return result;
+  }
+
+  Future<void> _setEncrypt(bool on) async {
+    if (!on && widget.encrypted) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('Onversleuteld versturen?'),
+          content: const Text('Het oorspronkelijke bericht was versleuteld. De tekst daarvan '
+              'staat ook in dit bericht en wordt dan leesbaar verstuurd.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Annuleren')),
+            FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Uitzetten')),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    setState(() => _encrypt = on);
+  }
+
+  void _attachOwnKey() {
+    const name = 'openpgp-sleutel.asc';
+    if (_attachments.any((a) => a.name == name)) return;
+    setState(() => _attachments.add(OutgoingAttachment(
+          name: name,
+          mediaType: MediaType.fromText('application/pgp-keys'),
+          data: utf8.encode(_ownKey!.info.publicKey),
+        )));
+  }
+
+  /// Of versleuteld versturen kan; legt anders uit waarom niet.
+  Future<bool> _checkEncryption() async {
+    if (_split(_bcc.text).isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('BCC kan niet samen met versleuteling: aan de sleutels kunnen anderen '
+              'zien wie er in de BCC staat. Stuur die persoon een apart bericht.')));
+      return false;
+    }
+    final missing = _missingKeys;
+    if (missing.isEmpty) return true;
+    final add = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Sleutel ontbreekt'),
+        content: Text('Je hebt nog geen PGP-sleutel van ${missing.join(', ')}. Vraag om de '
+            'publieke sleutel, of zet versleuteling uit.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Sluiten')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, true), child: const Text('Sleutel toevoegen')),
+        ],
+      ),
+    );
+    if (add == true && mounted && await addContactKeyDialog(context, _pgp)) await _loadKeys();
+    return false;
   }
 
   @override
@@ -143,7 +269,7 @@ class _ComposeScreenState extends State<ComposeScreen> {
     try {
       final picked = await widget.pickAttachments();
       if (picked.isEmpty || !mounted) return;
-      setState(() => _attachments.addAll(picked));
+      setState(() => _attachments.addAll(_cleanPhotos(picked)));
       if (_totalSize > _maxTotalSize) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('Let op: bijlagen samen ${formatSize(_totalSize)}. '
@@ -168,6 +294,8 @@ class _ComposeScreenState extends State<ComposeScreen> {
 
   Future<void> _send() async {
     if (!_formKey.currentState!.validate()) return;
+    if (_encrypt && !await _checkEncryption()) return;
+    if (!mounted) return;
     if (_subject.text.trim().isEmpty) {
       final ok = await showDialog<bool>(
         context: context,
@@ -197,16 +325,21 @@ class _ComposeScreenState extends State<ComposeScreen> {
         body: _body.text,
         replyTo: _isReply ? widget.original : null,
         attachments: _attachments,
+        transform: _encrypt ? (m) => _pgp.encrypt(m, _account, [...to, ...cc]) : null,
       );
       await _removeOldDraft();
-      await _store.addSent(SentMail(
-        accountId: _account.id,
-        to: to,
-        cc: cc,
-        subject: _subject.text.trim(),
-        body: _body.text,
-        sentAt: DateTime.now(),
-      ));
+      // Met IMAP staat het bericht al in Verzonden op de server; een lokale kopie
+      // is dan alleen maar een extra plek waar je mail kan uitlekken.
+      if (_account.imap == null) {
+        await _store.addSent(SentMail(
+          accountId: _account.id,
+          to: to,
+          cc: cc,
+          subject: _subject.text.trim(),
+          body: _body.text,
+          sentAt: DateTime.now(),
+        ));
+      }
       if (!mounted) return;
       _done = true;
       ScaffoldMessenger.of(context)
@@ -231,7 +364,7 @@ class _ComposeScreenState extends State<ComposeScreen> {
     setState(() => _busy = true);
     final messenger = ScaffoldMessenger.of(context);
     try {
-      final message = buildOutgoing(
+      var message = buildOutgoing(
         account: _account,
         to: _split(_to.text),
         cc: _split(_cc.text),
@@ -242,6 +375,8 @@ class _ComposeScreenState extends State<ComposeScreen> {
         inReplyTo: _isReply ? widget.original : null,
         isDraft: true,
       );
+      // Een concept hoeft alleen voor onszelf leesbaar te zijn.
+      if (_encrypt) message = await _pgp.encrypt(message, _account, const []);
       await _service.saveDraft(imap, message,
           replaceUid: widget.mode == ComposeMode.draft ? widget.draftUid : null);
       _done = true;
@@ -341,6 +476,7 @@ class _ComposeScreenState extends State<ComposeScreen> {
                 _field('BCC', _bcc, _validateList),
               ],
               _field('Onderwerp', _subject, null, isEmail: false),
+              if (_ownKey != null || _encrypt) _encryptionRow(),
               if (_attachments.isNotEmpty)
                 Container(
                   width: double.infinity,
@@ -382,6 +518,42 @@ class _ComposeScreenState extends State<ComposeScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _encryptionRow() {
+    final missing = _missingKeys;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: Theme.of(context).dividerColor))),
+      child: Row(
+        children: [
+          Icon(_encrypt ? Icons.lock : Icons.lock_open, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              !_encrypt
+                  ? 'Niet versleuteld'
+                  : missing.isNotEmpty
+                      ? 'Geen sleutel van ${missing.join(', ')}'
+                      : 'Versleuteld (onderwerp blijft leesbaar)',
+              style: const TextStyle(fontSize: 13),
+            ),
+          ),
+          if (_ownKey != null)
+            IconButton(
+              tooltip: 'Mijn publieke sleutel meesturen',
+              icon: const Icon(Icons.key_outlined),
+              onPressed: _busy ? null : _attachOwnKey,
+            ),
+          Switch(
+            key: const Key('encrypt'),
+            value: _encrypt,
+            onChanged: _busy ? null : _setEncrypt,
+          ),
+        ],
       ),
     );
   }

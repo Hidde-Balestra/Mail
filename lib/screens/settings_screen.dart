@@ -8,6 +8,7 @@ import '../services/account_store.dart';
 import '../services/notifications.dart';
 import '../services/settings_controller.dart';
 import 'account_screen.dart';
+import 'pgp_screen.dart';
 
 /// App-instellingen: weergave, lezen, acties, meldingen, accounts en info.
 class SettingsScreen extends StatefulWidget {
@@ -122,6 +123,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
           },
         ),
       );
+
+  Future<void> _manageMutedAccounts(SettingsController ctrl) => showDialog<void>(
+        context: context,
+        builder: (c) => ListenableBuilder(
+          listenable: ctrl,
+          builder: (c, _) => AlertDialog(
+            title: const Text('Meldingen per account'),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: _imapAccounts.isEmpty
+                  ? const Text('Geen accounts met een inbox (IMAP).')
+                  : ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (final a in _imapAccounts)
+                          SwitchListTile(
+                            key: Key('notify_${a.id}'),
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(a.email),
+                            value: !ctrl.value.mutedAccounts.contains(a.id),
+                            onChanged: (v) => ctrl.setAccountMuted(a.id, !v),
+                          ),
+                      ],
+                    ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c), child: const Text('Sluiten')),
+            ],
+          ),
+        ),
+      );
+
+  List<MailAccount> get _imapAccounts => _accounts.where((a) => a.imap != null).toList();
+
+  String _mutedAccountsLabel(AppSettings s) {
+    final muted = _imapAccounts.where((a) => s.mutedAccounts.contains(a.id));
+    return muted.isEmpty ? 'Alle accounts' : 'Uit voor ${muted.map((a) => a.email).join(', ')}';
+  }
 
   static String _themeLabel(ThemeMode m) => switch (m) {
         ThemeMode.system => 'Systeem volgen',
@@ -256,6 +295,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
               if (v != null) ctrl.update((s) => s.copyWith(swipeLeft: v));
             },
           ),
+          _header('Versturen'),
+          SwitchListTile(
+            secondary: const Icon(Icons.location_off_outlined),
+            title: const Text("Metadata uit foto's halen"),
+            subtitle: const Text('Verwijdert o.a. de locatie uit JPEG, PNG en WebP'),
+            value: s.stripPhotoMetadata,
+            onChanged: (v) => ctrl.update((s) => s.copyWith(stripPhotoMetadata: v)),
+          ),
+          ListTile(
+            leading: const Icon(Icons.lock_outline),
+            title: const Text('PGP-versleuteling'),
+            subtitle: const Text('Sleutels van jezelf en je contacten'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.push(
+                context, MaterialPageRoute(builder: (_) => PgpScreen(accounts: _accounts))),
+          ),
           if (_notificationsSupported) ...[
             _header('Meldingen'),
             SwitchListTile(
@@ -277,6 +332,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 await ctrl.update((s) => s.copyWith(notificationInterval: v));
                 await MailNotifications.schedule(enabled: true, intervalMinutes: v);
               },
+            ),
+            ListTile(
+              enabled: s.notifications,
+              leading: const Icon(Icons.manage_accounts_outlined),
+              title: const Text('Meldingen per account'),
+              subtitle: Text(_mutedAccountsLabel(s)),
+              onTap: () => _manageMutedAccounts(ctrl),
+            ),
+            ListTile(
+              enabled: s.notifications,
+              leading: const Icon(Icons.notifications_off_outlined),
+              title: const Text('Afzenders zonder melding'),
+              subtitle: Text(
+                  s.mutedSenders.isEmpty ? 'Geen' : '${s.mutedSenders.length} uitgesloten'),
+              onTap: () => showDialog<void>(
+                  context: context, builder: (_) => _MutedSendersDialog(ctrl)),
             ),
           ],
           _header('Accounts'),
@@ -319,5 +390,83 @@ class _SettingsScreenState extends State<SettingsScreen> {
         child: Text(text,
             style: TextStyle(
                 color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w600)),
+      );
+}
+
+/// Afzenders (adres of domein) uitsluiten van meldingen.
+class _MutedSendersDialog extends StatefulWidget {
+  final SettingsController ctrl;
+  const _MutedSendersDialog(this.ctrl);
+
+  @override
+  State<_MutedSendersDialog> createState() => _MutedSendersDialogState();
+}
+
+class _MutedSendersDialogState extends State<_MutedSendersDialog> {
+  final _input = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  void _add() {
+    final rule = AppSettings.parseMutedSender(_input.text);
+    setState(() => _error = rule == null ? 'Vul een e-mailadres of domein in' : null);
+    if (rule == null) return;
+    _input.clear();
+    widget.ctrl.setSenderMuted(rule, true);
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: widget.ctrl,
+        builder: (context, _) {
+          final list = widget.ctrl.value.mutedSenders.toList()..sort();
+          return AlertDialog(
+            title: const Text('Afzenders zonder melding'),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  TextField(
+                    key: const Key('mutedSender'),
+                    controller: _input,
+                    keyboardType: TextInputType.emailAddress,
+                    autocorrect: false,
+                    onSubmitted: (_) => _add(),
+                    decoration: InputDecoration(
+                      labelText: 'Adres of domein',
+                      hintText: 'info@winkel.nl of winkel.nl',
+                      errorText: _error,
+                      suffixIcon: IconButton(
+                        tooltip: 'Toevoegen',
+                        icon: const Icon(Icons.add),
+                        onPressed: _add,
+                      ),
+                    ),
+                  ),
+                  for (final e in list)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(e),
+                      subtitle: e.startsWith('@') ? const Text('Hele domein') : null,
+                      trailing: IconButton(
+                        tooltip: 'Verwijderen',
+                        icon: const Icon(Icons.close),
+                        onPressed: () => widget.ctrl.setSenderMuted(e, false),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context), child: const Text('Sluiten')),
+            ],
+          );
+        },
       );
 }

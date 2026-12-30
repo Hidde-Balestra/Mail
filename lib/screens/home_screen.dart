@@ -242,7 +242,9 @@ class _HomeScreenState extends State<HomeScreen> {
       context: context,
       builder: (c) => AlertDialog(
         title: const Text('Account verwijderen?'),
-        content: Text('${a.email} en de opgeslagen wachtwoorden worden verwijderd.'),
+        content: Text('${a.email}, de opgeslagen wachtwoorden, lokaal bewaarde verzonden '
+            'mails en een eventuele PGP-sleutel worden verwijderd. Zonder reservekopie '
+            'van die sleutel kun je versleutelde mails niet meer lezen.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Annuleren')),
           FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Verwijderen')),

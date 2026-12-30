@@ -105,6 +105,9 @@ class FakeMailService extends MailService {
   final List<String> log = [];
   final List<MimeMessage> savedDrafts = [];
   final List<Map<String, Object?>> sentMails = [];
+
+  /// Berichten zoals ze na versleutelen de deur uit gaan.
+  final List<MimeMessage> wireMessages = [];
   Object? failWith;
 
   void put(MailAccount a, String path, List<MimeMessage> msgs) =>
@@ -207,9 +210,19 @@ class FakeMailService extends MailService {
     required String body,
     MimeMessage? replyTo,
     List<OutgoingAttachment> attachments = const [],
+    MessageTransform? transform,
   }) async {
     log.add('send');
     _check();
+    if (transform != null) {
+      wireMessages.add(await transform(buildOutgoing(
+          account: account,
+          to: to,
+          cc: cc,
+          subject: subject,
+          body: body,
+          attachments: attachments)));
+    }
     sentMails.add({
       'to': to,
       'cc': cc,

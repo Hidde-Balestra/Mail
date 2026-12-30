@@ -43,6 +43,17 @@ class SettingsController extends ChangeNotifier {
 
   Future<void> untrustSender(String email) => update((s) => s.copyWith(
       trustedSenders: {...s.trustedSenders}..remove(email.toLowerCase())));
+
+  Future<void> setAccountMuted(String accountId, bool muted) => update((s) => s.copyWith(
+      mutedAccounts: muted
+          ? {...s.mutedAccounts, accountId}
+          : ({...s.mutedAccounts}..remove(accountId))));
+
+  /// [rule] is een adres of `@domein`, zie [AppSettings.parseMutedSender].
+  Future<void> setSenderMuted(String rule, bool muted) => update((s) => s.copyWith(
+      mutedSenders: muted
+          ? {...s.mutedSenders, rule.toLowerCase()}
+          : ({...s.mutedSenders}..remove(rule.toLowerCase()))));
 }
 
 /// Maakt de [SettingsController] beschikbaar in de widgetboom.

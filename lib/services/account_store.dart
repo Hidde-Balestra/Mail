@@ -4,9 +4,11 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/mail_account.dart';
+import 'pgp_service.dart';
 
 /// Bewaart accounts in SharedPreferences en wachtwoorden in secure storage
-/// (Windows Credential Manager / Android Keystore).
+/// (Windows Credential Manager / Android Keystore). Lokale kopieën van verzonden
+/// mails staan ook in secure storage: daar zit de volledige tekst in.
 class AccountStore {
   static const _accountsKey = 'accounts';
   static const _sentKey = 'sent_mails';
@@ -62,6 +64,9 @@ class AccountStore {
       ..removeWhere((a) => a.id == id);
     await _secure.delete(key: _pwKey(id, 'smtp'));
     await _secure.delete(key: _pwKey(id, 'imap'));
+    await _secure.delete(key: PgpService.storageKey(id));
+    final sent = await _readSent();
+    await _writeSent(sent.where((m) => m['accountId'] != id).toList());
     await _writeAccounts(accounts);
   }
 
@@ -72,24 +77,48 @@ class AccountStore {
   }
 
   Future<List<SentMail>> loadSent(String accountId) async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_sentKey);
-    if (raw == null) return [];
-    return (jsonDecode(raw) as List)
-        .map((e) => SentMail.fromJson(e as Map<String, dynamic>))
+    return (await _readSent())
+        .map(SentMail.fromJson)
         .where((m) => m.accountId == accountId)
         .toList()
       ..sort((a, b) => b.sentAt.compareTo(a.sentAt));
   }
 
   Future<void> addSent(SentMail mail) async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_sentKey);
-    final list = raw == null
-        ? <Map<String, dynamic>>[]
-        : (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
+    final list = await _readSent();
     list.insert(0, mail.toJson());
     if (list.length > _maxSent) list.removeRange(_maxSent, list.length);
-    await prefs.setString(_sentKey, jsonEncode(list));
+    await _writeSent(list);
+  }
+
+  Future<List<Map<String, dynamic>>> _readSent() async {
+    await migrateSent();
+    final raw = await _secure.read(key: _sentKey);
+    return raw == null ? [] : (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
+  }
+
+  Future<void> _writeSent(List<Map<String, dynamic>> list) => list.isEmpty
+      ? _secure.delete(key: _sentKey)
+      : _secure.write(key: _sentKey, value: jsonEncode(list));
+
+  /// Tot en met 1.3.1 stonden verzonden mails onversleuteld in SharedPreferences,
+  /// ook die van verwijderde accounts. Verplaatst ze naar secure storage en laat
+  /// mails van verwijderde accounts vallen.
+  Future<void> migrateSent() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_sentKey);
+    if (raw == null) return;
+    final accounts = prefs.getString(_accountsKey);
+    final ids = {
+      if (accounts != null)
+        for (final a in jsonDecode(accounts) as List) (a as Map<String, dynamic>)['id'],
+    };
+    final old = (jsonDecode(raw) as List)
+        .cast<Map<String, dynamic>>()
+        .where((m) => ids.contains(m['accountId']))
+        .toList();
+    // Eerst veilig wegschrijven, dan pas het origineel verwijderen.
+    if (await _secure.read(key: _sentKey) == null) await _writeSent(old);
+    await prefs.remove(_sentKey);
   }
 }

@@ -70,6 +70,9 @@ Future<T> _withCertCheck<T>(
   }
 }
 
+/// Bewerking van het opgebouwde bericht vlak voor verzending (bijv. versleutelen).
+typedef MessageTransform = Future<MimeMessage> Function(MimeMessage message);
+
 /// Wrapper rond enough_mail voor SMTP (versturen) en IMAP (ontvangen).
 class MailService {
   static const _timeout = Duration(seconds: 20);
@@ -134,10 +137,11 @@ class MailService {
     required String body,
     MimeMessage? replyTo,
     List<OutgoingAttachment> attachments = const [],
+    MessageTransform? transform,
   }) async {
     // Bcc bewust NIET in de headers: alleen in de SMTP-envelope hieronder.
     // Anders ziet elke ontvanger de Bcc-lijst, en dat staat ook verdacht.
-    final message = buildOutgoing(
+    var message = buildOutgoing(
       account: account,
       to: to,
       cc: cc,
@@ -147,6 +151,7 @@ class MailService {
       inReplyTo: replyTo,
     );
     final from = message.from!.first;
+    if (transform != null) message = await transform(message);
     final client = await _connectSmtp(account);
     try {
       await client.sendMessage(
@@ -413,8 +418,9 @@ class MailService {
               .where((u) => u > previous.lastUid)
               .toList();
           if (uids.isNotEmpty) {
+            // Ruim genoeg dat mail van gedempte afzenders de rest niet verdringt.
             final fetched = await c.uidFetchMessages(
-                MessageSequence.fromIds(uids.take(20).toList(), isUid: true),
+                MessageSequence.fromIds(uids.take(100).toList(), isUid: true),
                 '(UID FLAGS ENVELOPE)');
             unseen = fetched.messages;
           }
@@ -545,7 +551,7 @@ String describeMailError(Object e) {
     }
     return 'Het certificaat van "${e.host}" is ongeldig (${e.details}).';
   }
-  if (e is SmtpException)return 'SMTP-fout: ${e.message}';
+  if (e is SmtpException) return 'SMTP-fout: ${e.message}';
   if (e is ImapException) return 'IMAP-fout: ${e.message ?? e.toString()}';
   final s = e.toString();
   if (s.contains('HandshakeException')) {

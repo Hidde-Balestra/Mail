@@ -1,17 +1,21 @@
-import 'dart:io';
-
 import 'package:enough_mail/enough_mail.dart' hide MailAccount, ServerConfig;
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:open_filex/open_filex.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../models/mail_account.dart';
+import '../services/attachment_cache.dart';
 import '../services/compose_logic.dart';
+import '../services/inline_images.dart';
+import '../services/mail_checks.dart';
 import '../services/mail_service.dart';
+import '../services/notifications.dart';
+import '../services/pgp_service.dart';
 import '../services/settings_controller.dart';
 import '../widgets/mail_body.dart';
 import 'compose_screen.dart';
+import 'pgp_screen.dart';
 
 /// Wat het berichtscherm bij sluiten aan de lijst teruggeeft.
 enum MessageOutcome {
@@ -36,6 +40,13 @@ class MessageScreen extends StatefulWidget {
   final MimeMessage header;
   final MailService? service;
 
+  /// Of meldingen op dit platform kunnen (alleen Android); vervangbaar in tests.
+  final bool? notificationsSupported;
+  final PgpService? pgp;
+
+  /// Verstuurt het afmeldverzoek; vervangbaar in tests.
+  final Future<void> Function(Uri uri) oneClickUnsubscribe;
+
   const MessageScreen({
     super.key,
     required this.account,
@@ -43,6 +54,9 @@ class MessageScreen extends StatefulWidget {
     required this.folders,
     required this.header,
     this.service,
+    this.notificationsSupported,
+    this.pgp,
+    this.oneClickUnsubscribe = postOneClickUnsubscribe,
   });
 
   @override
@@ -53,6 +67,30 @@ class _MessageScreenState extends State<MessageScreen> {
   MimeMessage? _message;
   String? _error;
   late final MailService _service = widget.service ?? MailService();
+
+  late final PgpService _pgp = widget.pgp ?? PgpService();
+
+  /// Zoals het van de server kwam; [_message] is de ontsleutelde versie.
+  MimeMessage? _received;
+  PgpOpened? _opened;
+  String? _pgpError;
+  AuthResult _auth = const AuthResult(AuthVerdict.unknown);
+  List<String> _warnings = const [];
+  UnsubscribeOption? _unsubscribe;
+  bool _unsubscribed = false;
+  List<ContentInfo> _attachments = const [];
+
+  /// Publieke sleutel die met de mail is meegestuurd.
+  String? _attachedKey;
+
+  bool get _encrypted => _opened?.encrypted ?? false;
+
+  /// Bij inline PGP zitten de bijlagen nog in het oorspronkelijke bericht.
+  MimeMessage get _attachmentSource => (_opened?.inline ?? false) ? _received! : _message!;
+
+  /// Eigen verzonden mail en concepten hoeven niet gecontroleerd te worden.
+  bool get _isIncoming =>
+      widget.folder.role != FolderRole.sent && widget.folder.role != FolderRole.drafts;
 
   /// Of er iets veranderd is waarvoor de lijst moet herladen.
   bool _changed = false;
@@ -71,10 +109,191 @@ class _MessageScreenState extends State<MessageScreen> {
     }
     try {
       final m = await _service.fetchFull(widget.account.imap!, widget.folder.encodedPath, uid);
-      if (mounted) setState(() => _message = m);
+      PgpOpened? opened;
+      String? pgpError;
+      if (m != null) {
+        try {
+          opened = await _pgp.open(m, widget.account);
+        } on PgpException catch (e) {
+          pgpError = e.message;
+        } catch (e) {
+          pgpError = 'PGP-bericht openen is mislukt: $e';
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _received = m;
+        _opened = opened;
+        _pgpError = pgpError;
+        _message = opened?.message ?? m;
+        if (m == null) return;
+        _attachments = pgpError == null ? visibleAttachments(_attachmentSource) : const [];
+        _attachedKey = _findAttachedKey();
+        if (_isIncoming) {
+          _auth = checkAuthentication(m, imapHost: serverHostOf(widget.account));
+          _warnings = senderWarnings(m);
+          _unsubscribe = unsubscribeOption(m);
+        }
+      });
     } catch (e) {
       if (mounted) setState(() => _error = describeMailError(e));
     }
+  }
+
+  String? _findAttachedKey() {
+    for (final i in _attachments) {
+      final isKey = i.contentType?.mediaType.text.toLowerCase() == 'application/pgp-keys' ||
+          (i.fileName ?? '').toLowerCase().endsWith('.asc');
+      if (!isKey) continue;
+      final part = _attachmentSource.getPart(i.fetchId);
+      final key = part == null ? null : findPublicKey(armoredText(part));
+      if (key != null) return key;
+    }
+    return null;
+  }
+
+  @override
+  void dispose() {
+    AttachmentCache.clear(olderThan: const Duration(hours: 1));
+    super.dispose();
+  }
+
+  Future<void> _doUnsubscribe() async {
+    final option = _unsubscribe!;
+    final messenger = ScaffoldMessenger.of(context);
+    final how = switch (option.method) {
+      UnsubscribeMethod.oneClick => 'De app stuurt een afmeldverzoek naar ${option.target}.',
+      UnsubscribeMethod.mail => 'De app stuurt een afmeldmail naar ${option.target}.',
+      UnsubscribeMethod.website => 'De afmeldpagina op ${option.target} wordt geopend.',
+    };
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Afmelden?'),
+        content: Text([
+          how,
+          'De afzender ziet daardoor dat je adres in gebruik is. Doe dit alleen bij afzenders '
+              'die je kent; markeer echte spam liever als spam.',
+          if (_auth.verdict != AuthVerdict.verified)
+            'Let op: het is niet bevestigd dat deze mail echt van de afzender komt.',
+        ].join('\n\n')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Annuleren')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Afmelden')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      switch (option.method) {
+        case UnsubscribeMethod.oneClick:
+          await widget.oneClickUnsubscribe(option.uri);
+        case UnsubscribeMethod.mail:
+          final mail = unsubscribeMail(option.uri);
+          await _service.send(
+              account: widget.account, to: [mail.to], subject: mail.subject, body: mail.body);
+        case UnsubscribeMethod.website:
+          await launchUrl(option.uri, mode: LaunchMode.externalApplication);
+          return;
+      }
+      if (mounted) setState(() => _unsubscribed = true);
+      messenger.showSnackBar(const SnackBar(content: Text('Afmeldverzoek verstuurd')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+        content: Text('Afmelden mislukt: ${describeMailError(e)}'),
+        action: option.method == UnsubscribeMethod.oneClick
+            ? SnackBarAction(
+                label: 'Website',
+                onPressed: () => launchUrl(option.uri, mode: LaunchMode.externalApplication))
+            : null,
+      ));
+    }
+  }
+
+  void _showAuthDetails() => showDialog<void>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: Text(_authLabel),
+          content: Text([
+            switch (_auth.verdict) {
+              AuthVerdict.verified => 'Je mailserver heeft bevestigd dat deze mail echt van het '
+                  'domein van de afzender komt. Dat zegt niets over de bedoelingen van de afzender.',
+              AuthVerdict.failed => 'De controle van je mailserver is mislukt. De mail is '
+                  'mogelijk vervalst. Klik nergens op en geef geen gegevens door.',
+              AuthVerdict.unconfirmed => 'Je mailserver kon niet bevestigen dat deze mail echt '
+                  'van het domein van de afzender komt. Dat gebeurt ook bij slecht ingestelde of '
+                  'doorgestuurde mail.',
+              AuthVerdict.unknown => 'Je mailserver geeft geen betrouwbare uitslag door, dus de '
+                  'app kan de afzender niet controleren.',
+            },
+            if (_auth.methods.isNotEmpty)
+              _auth.methods.entries.map((e) => '${e.key.toUpperCase()}: ${e.value}').join('\n'),
+          ].join('\n\n')),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Sluiten')),
+          ],
+        ),
+      );
+
+  String get _authLabel => switch (_auth.verdict) {
+        AuthVerdict.verified => 'Afzender bevestigd',
+        AuthVerdict.failed => 'Mogelijk vervalst',
+        AuthVerdict.unconfirmed => 'Afzender niet bevestigd',
+        AuthVerdict.unknown => 'Afzender niet gecontroleerd',
+      };
+
+  String get _pgpLabel {
+    final signature = switch (_opened!.signature) {
+      PgpSignature.valid => 'handtekening klopt',
+      PgpSignature.invalid => 'handtekening klopt NIET',
+      PgpSignature.none => 'niet ondertekend',
+      PgpSignature.unknownKey => 'handtekening niet gecontroleerd: geen sleutel van afzender',
+    };
+    return _encrypted ? 'Versleuteld · $signature' : 'PGP: $signature';
+  }
+
+  /// Labels onder de afzender: echtheid, PGP, afmelden.
+  Widget _statusChips() {
+    final scheme = Theme.of(context).colorScheme;
+    final failed = _auth.verdict == AuthVerdict.failed;
+    return Wrap(
+      spacing: 8,
+      children: [
+        if (_isIncoming)
+          ActionChip(
+            avatar: Icon(
+                switch (_auth.verdict) {
+                  AuthVerdict.verified => Icons.verified_outlined,
+                  AuthVerdict.failed => Icons.gpp_bad_outlined,
+                  _ => Icons.help_outline,
+                },
+                size: 16,
+                color: failed ? scheme.onErrorContainer : null),
+            backgroundColor: failed ? scheme.errorContainer : null,
+            label: Text(_authLabel),
+            onPressed: _showAuthDetails,
+          ),
+        if (_opened != null)
+          Chip(
+            avatar: Icon(_encrypted ? Icons.lock : Icons.draw_outlined, size: 16),
+            backgroundColor:
+                _opened!.signature == PgpSignature.invalid ? scheme.errorContainer : null,
+            label: Text(_pgpLabel, softWrap: true, maxLines: 2),
+          ),
+        if (_attachedKey != null && _isIncoming)
+          ActionChip(
+            avatar: const Icon(Icons.key_outlined, size: 16),
+            label: const Text('PGP-sleutel toevoegen'),
+            onPressed: () => confirmContactKey(context, _pgp, _attachedKey!),
+          ),
+        if (_unsubscribe != null)
+          ActionChip(
+            avatar: const Icon(Icons.unsubscribe_outlined, size: 16),
+            label: Text(_unsubscribed ? 'Afmelding verstuurd' : 'Afmelden'),
+            onPressed: _unsubscribed ? null : _doUnsubscribe,
+          ),
+      ],
+    );
   }
 
   /// fetchId van de bijlage die nu geopend wordt.
@@ -86,21 +305,18 @@ class _MessageScreenState extends State<MessageScreen> {
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _opening = info.fetchId);
     try {
-      final part = _message!.getPart(info.fetchId);
+      final part = _attachmentSource.getPart(info.fetchId);
       final data = part?.decodeContentBinary();
       if (data == null) {
         messenger.showSnackBar(
             const SnackBar(content: Text('Bijlage kon niet worden gelezen')));
         return;
       }
-      final tmp = await getTemporaryDirectory();
       // Per bericht een eigen map, zodat bijlagen met dezelfde naam niet botsen.
-      final dir = Directory(
-          '${tmp.path}${Platform.pathSeparator}bijlagen${Platform.pathSeparator}'
-          '${widget.header.uid ?? 0}_${info.fetchId.replaceAll('.', '_')}');
-      await dir.create(recursive: true);
-      final file = File('${dir.path}${Platform.pathSeparator}${_safeFileName(info)}');
-      await file.writeAsBytes(data, flush: true);
+      final file = await AttachmentCache.write(
+          '${widget.header.uid ?? 0}_${info.fetchId.replaceAll('.', '_')}',
+          _safeFileName(info),
+          data);
 
       final result = await OpenFilex.open(file.path,
           type: info.contentType?.mediaType.text);
@@ -134,6 +350,13 @@ class _MessageScreenState extends State<MessageScreen> {
       widget.folder.role != FolderRole.archive;
 
   void _close(MessageOutcome outcome) => Navigator.pop(context, outcome);
+
+  Future<void> _setSenderMuted(String sender, bool muted) async {
+    await SettingsScope.read(context).setSenderMuted(sender, muted);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(muted ? 'Geen meldingen meer van $sender' : 'Meldingen weer aan voor $sender')));
+  }
 
   Future<void> _delete() async {
     if (_isPermanentDelete || SettingsScope.read(context).value.confirmDelete) {
@@ -237,6 +460,8 @@ class _MessageScreenState extends State<MessageScreen> {
           draftPath: mode == ComposeMode.draft ? widget.folder.encodedPath : null,
           draftUid: mode == ComposeMode.draft ? widget.header.uid : null,
           service: widget.service,
+          pgp: widget.pgp,
+          encrypted: _encrypted,
         ),
       ),
     );
@@ -265,7 +490,7 @@ class _MessageScreenState extends State<MessageScreen> {
     final settings = SettingsScope.of(context).value;
     final sender = m.from?.firstOrNull?.email;
     final isDraft = widget.folder.role == FolderRole.drafts;
-    final ready = _message != null;
+    final ready = _message != null && _pgpError == null;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -315,6 +540,7 @@ class _MessageScreenState extends State<MessageScreen> {
                 'unread' => _markUnread(),
                 'move' => _move(),
                 'archive' => _close(MessageOutcome.archive),
+                'mute' => _setSenderMuted(sender!, !settings.isSenderMuted(sender)),
                 _ => null,
               },
               itemBuilder: (_) => [
@@ -322,6 +548,19 @@ class _MessageScreenState extends State<MessageScreen> {
                 if (_hasArchive) const PopupMenuItem(value: 'archive', child: Text('Archiveren')),
                 if (widget.folders.length > 1)
                   const PopupMenuItem(value: 'move', child: Text('Verplaatsen...')),
+                if (sender != null &&
+                    !isDraft &&
+                    (widget.notificationsSupported ?? MailNotifications.supported))
+                  PopupMenuItem(
+                    value: 'mute',
+                    // Een gedempt domein zet je weer aan via de instellingen.
+                    enabled: !settings.isDomainMuted(sender),
+                    child: Text(settings.isDomainMuted(sender)
+                        ? 'Meldingen uit voor dit domein'
+                        : settings.isSenderMuted(sender)
+                            ? 'Meldingen van afzender aanzetten'
+                            : 'Geen meldingen van afzender'),
+                  ),
               ],
             ),
           ],
@@ -348,6 +587,7 @@ class _MessageScreenState extends State<MessageScreen> {
                   : Text(DateFormat('d MMM yyyy\nHH:mm').format(date.toLocal()),
                       textAlign: TextAlign.right),
             ),
+            if (_message != null) _statusChips(),
             const Divider(),
             if (_error != null)
               Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error))
@@ -356,10 +596,14 @@ class _MessageScreenState extends State<MessageScreen> {
                 padding: EdgeInsets.all(32),
                 child: Center(child: CircularProgressIndicator()),
               )
+            else if (_pgpError != null)
+              WarningCard([_pgpError!])
             else ...[
+              if (_warnings.isNotEmpty) WarningCard(_warnings),
               MailBody(
                 message: _message!,
-                autoLoadImages: settings.shouldLoadImagesFrom(sender),
+                // Bij versleutelde mail nooit vanzelf iets van internet halen.
+                autoLoadImages: !_encrypted && settings.shouldLoadImagesFrom(sender),
                 textScale: settings.mailTextScale,
                 onTrustSender: sender == null
                     ? null
@@ -372,12 +616,12 @@ class _MessageScreenState extends State<MessageScreen> {
                   ),
                 ),
               ),
-              if (_message!.findContentInfo().isNotEmpty) ...[
+              if (_attachments.isNotEmpty) ...[
                 const SizedBox(height: 16),
                 Wrap(
                   spacing: 8,
                   children: [
-                    for (final info in _message!.findContentInfo())
+                    for (final info in _attachments)
                       ActionChip(
                         avatar: _opening == info.fetchId
                             ? const SizedBox(

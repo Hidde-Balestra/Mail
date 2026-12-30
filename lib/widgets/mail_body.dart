@@ -5,6 +5,7 @@ import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/html_sanitizer.dart';
+import '../services/inline_images.dart';
 
 /// Toont de inhoud van een mail: opgeschoonde HTML of platte tekst met
 /// klikbare links. Trackers worden altijd verwijderd; externe afbeeldingen
@@ -56,7 +57,9 @@ class _MailBodyState extends State<MailBody> {
     final raw = _rawHtml;
     final plain = (_plain ?? '').trim();
     if (raw != null && raw.trim().isNotEmpty) {
-      final s = sanitizeEmailHtml(raw, allowRemoteImages: _loadImages);
+      final s = sanitizeEmailHtml(raw,
+          allowRemoteImages: _loadImages,
+          inlineImage: (cid) => inlineImageDataUri(widget.message, cid));
       // Blijft er na het opschonen niets zichtbaars over, toon dan de
       // platte-tekstversie in plaats van een leeg vak.
       if (s.hasContent || plain.isEmpty) {
@@ -84,6 +87,9 @@ class _MailBodyState extends State<MailBody> {
       return true; // andere schema's negeren
     }
     final cleaned = cleanUrl(url);
+    final warning = _sanitized?.suspiciousLinks[url] ??
+        _sanitized?.suspiciousLinks[cleaned] ??
+        linkHostWarning(cleaned);
     if (!mounted) return true;
     await showModalBottomSheet<void>(
       context: context,
@@ -102,6 +108,10 @@ class _MailBodyState extends State<MailBody> {
               const SizedBox(height: 4),
               SelectableText(cleaned,
                   maxLines: 4, style: Theme.of(c).textTheme.bodySmall),
+              if (warning != null) ...[
+                const SizedBox(height: 12),
+                WarningCard([warning]),
+              ],
               const SizedBox(height: 16),
               Row(
                 children: [
@@ -159,6 +169,14 @@ class _MailBodyState extends State<MailBody> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (s.suspiciousLinks.isNotEmpty)
+          WarningCard([
+            s.suspiciousLinks.length == 1
+                ? s.suspiciousLinks.values.first
+                : '${s.suspiciousLinks.length} links gaan ergens anders heen dan je zou '
+                    'verwachten. Tik op een link om het echte adres te zien.',
+            'Nieuwsbrieven doen dit soms ook; vul nergens zomaar gegevens in.',
+          ]),
         if (s.blockedImages > 0 || s.removedTrackers > 0 || s.cleanedLinks > 0)
           _PrivacyBanner(
             result: s,
@@ -193,6 +211,34 @@ class _MailBodyState extends State<MailBody> {
 
   static String _hex(Color c) =>
       '#${(c.toARGB32() & 0xFFFFFF).toRadixString(16).padLeft(6, '0')}';
+}
+
+/// Opvallende kaart met waarschuwingen (phishing).
+class WarningCard extends StatelessWidget {
+  final List<String> lines;
+  const WarningCard(this.lines, {super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      color: scheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            Icon(Icons.warning_amber_rounded, color: scheme.onErrorContainer),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(lines.join('\n'),
+                  style: TextStyle(color: scheme.onErrorContainer, fontSize: 13)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _PrivacyBanner extends StatelessWidget {

@@ -27,6 +27,8 @@ void main() {
         groupThreads: true,
         notifications: true,
         notificationInterval: 60,
+        mutedAccounts: {'acc1'},
+        mutedSenders: {'a@b.nl', '@winkel.nl'},
       );
       final back = AppSettings.fromJson(
           jsonDecode(jsonEncode(s.toJson())) as Map<String, dynamic>);
@@ -53,6 +55,27 @@ void main() {
       expect(ask.shouldLoadImagesFrom(null), isFalse);
       expect(const AppSettings(remoteImages: RemoteImagePolicy.always)
           .shouldLoadImagesFrom('ander@x.nl'), isTrue);
+    });
+  });
+
+  group('afzenders dempen', () {
+    test('invoer wordt een adres of @domein', () {
+      expect(AppSettings.parseMutedSender(' Info@Winkel.nl '), 'info@winkel.nl');
+      expect(AppSettings.parseMutedSender('winkel.nl'), '@winkel.nl');
+      expect(AppSettings.parseMutedSender('@winkel.nl'), '@winkel.nl');
+      for (final bad in ['', 'winkel', 'a@', 'a@b', 'a b@c.nl', 'a@b@c.nl']) {
+        expect(AppSettings.parseMutedSender(bad), isNull, reason: bad);
+      }
+    });
+
+    test('adres exact, domein inclusief subdomeinen', () {
+      const s = AppSettings(mutedSenders: {'jan@x.nl', '@winkel.nl'});
+      expect(s.isSenderMuted('Jan@X.nl'), isTrue);
+      expect(s.isSenderMuted('piet@x.nl'), isFalse);
+      expect(s.isSenderMuted('info@winkel.nl'), isTrue);
+      expect(s.isSenderMuted('info@nieuws.Winkel.nl'), isTrue);
+      expect(s.isSenderMuted('info@mijnwinkel.nl'), isFalse);
+      expect(s.isSenderMuted(null), isFalse);
     });
   });
 

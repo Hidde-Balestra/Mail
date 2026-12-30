@@ -1,6 +1,8 @@
 import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html_parser;
 
+import 'domains.dart';
+
 /// Resultaat van het opschonen van een HTML-mail.
 class SanitizedHtml {
   final String html;
@@ -17,8 +19,53 @@ class SanitizedHtml {
   /// Of er na het opschonen nog zichtbare tekst of afbeeldingen over zijn.
   final bool hasContent;
 
+  /// Links die iets anders doen dan ze lijken: link → uitleg.
+  final Map<String, String> suspiciousLinks;
+
   const SanitizedHtml(this.html, this.blockedImages, this.removedTrackers, this.cleanedLinks,
-      {this.hasContent = true});
+      {this.hasContent = true, this.suspiciousLinks = const {}});
+}
+
+/// Bestandsnamen die op een domein lijken ("factuur.pdf").
+const _fileExtensions = {
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'jpg', 'jpeg', 'png', 'gif',
+  'html', 'htm', 'txt', 'csv', 'ics', 'php', 'js', 'xml', 'json', 'mp3', 'mp4',
+};
+
+/// Waarschuwing over het adres zelf, of `null` als er niets opvalt.
+String? linkHostWarning(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null || !(uri.isScheme('http') || uri.isScheme('https'))) return null;
+  String host;
+  try {
+    host = Uri.decodeComponent(uri.host).toLowerCase();
+  } catch (_) {
+    host = uri.host;
+  }
+  if (uri.userInfo.isNotEmpty) {
+    return 'De link bevat een misleidend adres vóór het @-teken. Het echte adres is $host.';
+  }
+  if (isIpHost(host)) return 'De link gaat naar een kaal IP-adres ($host) in plaats van een domein.';
+  if (host.contains('xn--') || host.codeUnits.any((c) => c > 127)) {
+    return 'Het domein bevat bijzondere tekens die op gewone letters kunnen lijken.';
+  }
+  return null;
+}
+
+/// Vergelijkt de zichtbare tekst van een link met waar hij echt heen gaat.
+String? linkWarning(String text, String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null || !(uri.isScheme('http') || uri.isScheme('https'))) return null;
+  final shown = RegExp(r'^(?:https?://)?((?:[\w-]+\.)+([a-z]{2,}))(?::\d+)?(?:[/?#]\S*)?$',
+          caseSensitive: false)
+      .firstMatch(text.replaceAll(RegExp(r'[\u200b-\u200d\ufeff]'), '').trim());
+  if (shown != null && !_fileExtensions.contains(shown.group(2)!.toLowerCase())) {
+    final host = shown.group(1)!.toLowerCase();
+    if (!sameDomain(host, uri.host)) {
+      return 'De tekst van de link zegt $host, maar hij gaat naar ${uri.host}.';
+    }
+  }
+  return linkHostWarning(url);
 }
 
 /// Elementen die nooit in een mail thuishoren: actieve inhoud of externe bronnen.
@@ -194,7 +241,10 @@ String _stripCssUrls(String css) => css
 
 /// Schoont een HTML-mail op. Met [allowRemoteImages] worden gewone externe
 /// afbeeldingen toegestaan; trackers worden altijd verwijderd.
-SanitizedHtml sanitizeEmailHtml(String input, {bool allowRemoteImages = false}) {
+/// [inlineImage] geeft bij een `cid:`-verwijzing de afbeelding uit de mail zelf
+/// als data-URI.
+SanitizedHtml sanitizeEmailHtml(String input,
+    {bool allowRemoteImages = false, String? Function(String cid)? inlineImage}) {
   final doc = html_parser.parse(input);
   var blocked = 0, trackers = 0, cleanedLinks = 0;
 
@@ -247,6 +297,12 @@ SanitizedHtml sanitizeEmailHtml(String input, {bool allowRemoteImages = false}) 
 
   for (final img in doc.querySelectorAll('img').toList()) {
     final src = img.attributes['src'];
+    if (src != null && src.trim().toLowerCase().startsWith('cid:')) {
+      // Zit in de mail zelf: tonen doet geen extern verzoek.
+      final data = inlineImage?.call(src.trim());
+      data == null ? _replaceWithAlt(img) : img.attributes['src'] = data;
+      continue;
+    }
     if (_isPixel(img) || (src != null && _isRemote(src) && _trackerPatterns.hasMatch(src))) {
       trackers++;
       img.remove();
@@ -254,26 +310,27 @@ SanitizedHtml sanitizeEmailHtml(String input, {bool allowRemoteImages = false}) 
     }
     if (src == null || src.trim().isEmpty) {
       img.remove();
-    } else if (src.trim().toLowerCase().startsWith('cid:')) {
-      // Ingesloten bijlage-afbeelding; wordt (nog) niet ondersteund.
-      _replaceWithAlt(img);
     } else if (_isRemote(src) && !allowRemoteImages) {
       blocked++;
       _replaceWithAlt(img);
     }
   }
 
+  final suspicious = <String, String>{};
   for (final a in doc.querySelectorAll('a[href]')) {
     final href = a.attributes['href']!;
     final cleaned = cleanUrl(href);
     if (cleaned != href.trim()) cleanedLinks++;
     a.attributes['href'] = cleaned;
+    final warning = linkWarning(a.text, cleaned);
+    if (warning != null) suspicious[cleaned] = warning;
   }
 
   final body = doc.body?.innerHtml ?? doc.outerHtml;
   final hasContent = (doc.body?.text ?? '').trim().isNotEmpty ||
       doc.querySelectorAll('img').isNotEmpty;
-  return SanitizedHtml(body, blocked, trackers, cleanedLinks, hasContent: hasContent);
+  return SanitizedHtml(body, blocked, trackers, cleanedLinks,
+      hasContent: hasContent, suspiciousLinks: suspicious);
 }
 
 /// Directe rijen van een tabel (ook via thead/tbody/tfoot), zonder die van

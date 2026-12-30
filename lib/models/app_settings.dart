@@ -51,6 +51,16 @@ class AppSettings {
   /// minimaal 15 minuten toe.
   final int notificationInterval;
 
+  /// Id's van accounts waarvoor geen meldingen komen.
+  final Set<String> mutedAccounts;
+
+  /// Afzenders zonder meldingen (lowercase): een adres (`info@winkel.nl`) of een
+  /// heel domein (`@winkel.nl`, inclusief subdomeinen).
+  final Set<String> mutedSenders;
+
+  /// Locatie en andere metadata verwijderen uit foto's die je verstuurt.
+  final bool stripPhotoMetadata;
+
   static const accentChoices = <int>[
     0xFF3B6FD8, // blauw (standaard)
     0xFF0F9D8A, // groen-blauw
@@ -75,6 +85,9 @@ class AppSettings {
     this.groupThreads = false,
     this.notifications = false,
     this.notificationInterval = 15,
+    this.mutedAccounts = const {},
+    this.mutedSenders = const {},
+    this.stripPhotoMetadata = true,
   });
 
   Color get accent => Color(accentColor);
@@ -82,6 +95,28 @@ class AppSettings {
   bool shouldLoadImagesFrom(String? sender) =>
       remoteImages == RemoteImagePolicy.always ||
       (sender != null && trustedSenders.contains(sender.toLowerCase()));
+
+  /// Maakt van invoer een regel voor [mutedSenders]: een adres, of `@domein`.
+  /// Geeft `null` als het geen van beide is.
+  static String? parseMutedSender(String input) {
+    final v = input.trim().toLowerCase();
+    final m = RegExp(r'^([^\s@<>,;]*@)?((?:[^\s@<>,;.]+\.)+[^\s@<>,;.]+)$').firstMatch(v);
+    if (m == null) return null;
+    return m[1] == null ? '@$v' : v;
+  }
+
+  /// Of het hele domein van [sender] gedempt is.
+  bool isDomainMuted(String? sender) {
+    final at = sender?.lastIndexOf('@') ?? -1;
+    if (at < 0) return false;
+    final domain = sender!.substring(at + 1).toLowerCase();
+    return mutedSenders.any((r) =>
+        r.startsWith('@') && (domain == r.substring(1) || domain.endsWith('.${r.substring(1)}')));
+  }
+
+  /// Of er voor [sender] geen melding moet komen.
+  bool isSenderMuted(String? sender) =>
+      sender != null && (mutedSenders.contains(sender.toLowerCase()) || isDomainMuted(sender));
 
   AppSettings copyWith({
     ThemeMode? themeMode,
@@ -95,6 +130,9 @@ class AppSettings {
     bool? groupThreads,
     bool? notifications,
     int? notificationInterval,
+    Set<String>? mutedAccounts,
+    Set<String>? mutedSenders,
+    bool? stripPhotoMetadata,
   }) =>
       AppSettings(
         themeMode: themeMode ?? this.themeMode,
@@ -108,6 +146,9 @@ class AppSettings {
         groupThreads: groupThreads ?? this.groupThreads,
         notifications: notifications ?? this.notifications,
         notificationInterval: notificationInterval ?? this.notificationInterval,
+        mutedAccounts: mutedAccounts ?? this.mutedAccounts,
+        mutedSenders: mutedSenders ?? this.mutedSenders,
+        stripPhotoMetadata: stripPhotoMetadata ?? this.stripPhotoMetadata,
       );
 
   Map<String, dynamic> toJson() => {
@@ -122,6 +163,9 @@ class AppSettings {
         'groupThreads': groupThreads,
         'notifications': notifications,
         'notificationInterval': notificationInterval,
+        'mutedAccounts': mutedAccounts.toList()..sort(),
+        'mutedSenders': mutedSenders.toList()..sort(),
+        'stripPhotoMetadata': stripPhotoMetadata,
       };
 
   /// Leest instellingen; onbekende of ontbrekende waarden vallen terug op de standaard.
@@ -130,6 +174,11 @@ class AppSettings {
     T pick<T>(String key, T fallback) {
       final v = json[key];
       return v is T ? v : fallback;
+    }
+
+    Set<String> pickSet(String key) {
+      final v = json[key];
+      return v is List ? v.whereType<String>().toSet() : const {};
     }
 
     E pickEnum<E extends Enum>(List<E> values, String key, E fallback) {
@@ -144,15 +193,16 @@ class AppSettings {
       mailTextScale:
           scale is num ? scale.toDouble().clamp(0.8, 1.6) : d.mailTextScale,
       remoteImages: pickEnum(RemoteImagePolicy.values, 'remoteImages', d.remoteImages),
-      trustedSenders: (json['trustedSenders'] is List)
-          ? (json['trustedSenders'] as List).whereType<String>().toSet()
-          : d.trustedSenders,
+      trustedSenders: pickSet('trustedSenders'),
       confirmDelete: pick('confirmDelete', d.confirmDelete),
       swipeLeft: pickEnum(SwipeAction.values, 'swipeLeft', d.swipeLeft),
       fetchCount: pick('fetchCount', d.fetchCount),
       groupThreads: pick('groupThreads', d.groupThreads),
       notifications: pick('notifications', d.notifications),
       notificationInterval: pick('notificationInterval', d.notificationInterval),
+      mutedAccounts: pickSet('mutedAccounts'),
+      mutedSenders: pickSet('mutedSenders'),
+      stripPhotoMetadata: pick('stripPhotoMetadata', d.stripPhotoMetadata),
     );
   }
 }

@@ -1,13 +1,16 @@
 import 'dart:typed_data';
 
+import 'package:enough_mail/enough_mail.dart' show MimeMessage;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mail_client/models/app_settings.dart';
+import 'package:mail_client/models/mail_account.dart';
 import 'package:mail_client/screens/compose_screen.dart';
 import 'package:mail_client/screens/message_screen.dart';
 import 'package:mail_client/screens/settings_screen.dart';
 import 'package:mail_client/services/compose_logic.dart';
 import 'package:mail_client/services/mail_service.dart';
+import 'package:mail_client/services/pgp_service.dart';
 import 'package:mail_client/services/settings_controller.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -42,6 +45,36 @@ Future<List<Object?>> pushFromStart(WidgetTester tester, Widget screen,
 String fieldText(WidgetTester tester, String key) =>
     tester.widget<EditableText>(find.descendant(
         of: find.byKey(Key(key)), matching: find.byType(EditableText))).controller.text;
+
+/// Een headerblok + HTML zoals het van de server komt.
+MimeMessage raw(List<String> headers, String html) => MimeMessage.parseFromText(
+    [...headers, 'MIME-Version: 1.0', 'Content-Type: text/html; charset=utf-8', '', html, '']
+        .join('\r\n'))
+  ..uid = 5
+  ..flags = [];
+
+const _key = PgpKeyInfo(publicKey: 'PUB', fingerprint: 'ABCD', emails: ['x@x.nl']);
+
+class FakePgp extends PgpService {
+  bool own;
+  final Map<String, PgpKeyInfo> known;
+  PgpOpened? Function(MimeMessage m)? onOpen;
+  final List<List<String>> encryptedFor = [];
+  FakePgp({this.own = true, this.known = const {}, this.onOpen});
+
+  @override
+  Future<PgpOwnKey?> ownKey(String accountId) async =>
+      own ? const PgpOwnKey(info: _key, privateKey: 'P', passphrase: 'x') : null;
+  @override
+  Future<Map<String, PgpKeyInfo>> contacts() async => known;
+  @override
+  Future<PgpOpened?> open(MimeMessage m, MailAccount account) async => onOpen?.call(m);
+  @override
+  Future<MimeMessage> encrypt(MimeMessage plain, MailAccount account, List<String> to) async {
+    encryptedFor.add(to);
+    return wrapEncrypted(plain, '-----BEGIN PGP MESSAGE-----\n\nabc\n-----END PGP MESSAGE-----');
+  }
+}
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -88,7 +121,7 @@ void main() {
       expect(service.sentMails.single['attachments'], ['b.jpg']);
       expect(service.sentMails.single['replyTo'], isNull,
           reason: 'doorsturen is geen antwoord');
-      expect(store.sent.single.subject, 'Fwd: Foto\'s');
+      expect(store.sent, isEmpty, reason: 'met IMAP geen extra lokale kopie');
     });
 
     testWidgets('bijlage toevoegen via de bestandskiezer', (tester) async {
@@ -291,6 +324,183 @@ void main() {
     });
   });
 
+  group('versleuteld opstellen', () {
+    final me = account('ik', email: 'ik@test.nl');
+    Future<(FakeMailService, FakePgp)> compose(WidgetTester tester,
+        {bool encrypted = false, Map<String, PgpKeyInfo> known = const {}}) async {
+      final service = FakeMailService();
+      final pgp = FakePgp(known: known);
+      await pushFromStart(
+          tester,
+          ComposeScreen(
+              account: me, service: service, store: FakeStore([me]), pgp: pgp, encrypted: encrypted));
+      await tester.enterText(find.byKey(const Key('field_Aan')), 'anna@x.nl');
+      await tester.enterText(find.byKey(const Key('field_Onderwerp')), 'Hoi');
+      await tester.enterText(find.byKey(const Key('body')), 'GEHEIM');
+      await tester.pumpAndSettle();
+      return (service, pgp);
+    }
+
+    testWidgets('met sleutel: gaat alleen versleuteld de deur uit', (tester) async {
+      final (service, pgp) = await compose(tester, known: {'anna@x.nl': _key});
+      await tester.tap(find.byKey(const Key('encrypt')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('onderwerp blijft leesbaar'), findsOneWidget);
+      await tester.tap(find.byTooltip('Versturen'));
+      await tester.pumpAndSettle();
+      expect(pgp.encryptedFor, [
+        ['anna@x.nl']
+      ]);
+      expect(service.wireMessages.single.renderMessage(), isNot(contains('GEHEIM')));
+    });
+
+    testWidgets('zonder sleutel van de ontvanger wordt niets verstuurd', (tester) async {
+      final (service, _) = await compose(tester, encrypted: true);
+      await tester.tap(find.byTooltip('Versturen'));
+      await tester.pumpAndSettle();
+      expect(find.text('Sleutel ontbreekt'), findsOneWidget);
+      expect(service.log, isNot(contains('send')));
+    });
+
+    testWidgets('BCC en versleuteling gaan niet samen', (tester) async {
+      final (service, _) =
+          await compose(tester, encrypted: true, known: {'anna@x.nl': _key});
+      await tester.tap(find.byTooltip('CC/BCC'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('field_BCC')), 'stiekem@x.nl');
+      await tester.tap(find.byTooltip('Versturen'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('BCC kan niet samen'), findsOneWidget);
+      expect(service.log, isNot(contains('send')));
+    });
+
+    testWidgets('antwoord op versleutelde mail: uitzetten vraagt bevestiging', (tester) async {
+      await compose(tester, encrypted: true, known: {'anna@x.nl': _key});
+      await tester.tap(find.byKey(const Key('encrypt')));
+      await tester.pumpAndSettle();
+      expect(find.text('Onversleuteld versturen?'), findsOneWidget);
+      await tester.tap(find.text('Annuleren'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(find.byKey(const Key('encrypt'))).value, isTrue);
+    });
+
+    testWidgets('concept van versleuteld bericht wordt versleuteld opgeslagen', (tester) async {
+      final (service, pgp) =
+          await compose(tester, encrypted: true, known: {'anna@x.nl': _key});
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Opslaan'));
+      await tester.pumpAndSettle();
+      expect(pgp.encryptedFor, [<String>[]]);
+      expect(service.savedDrafts.single.renderMessage(), isNot(contains('GEHEIM')));
+    });
+  });
+
+  group('controles bij het lezen', () {
+    final me = account('ik', email: 'ik@test.nl');
+    Future<FakeMailService> show(WidgetTester tester, MimeMessage m,
+        {PgpService? pgp, Future<void> Function(Uri)? post, AppSettings? settings}) async {
+      final service = FakeMailService()..put(me, 'INBOX', [m]);
+      await tester.binding.setSurfaceSize(const Size(500, 1200));
+      await tester.pumpWidget(testApp(
+          MessageScreen(
+              account: me,
+              folder: MailFolder.inbox,
+              folders: standardFolders,
+              header: m,
+              service: service,
+              pgp: pgp ?? FakePgp(),
+              oneClickUnsubscribe: post ?? (_) async {}),
+          settings: SettingsController(settings ?? const AppSettings())));
+      await tester.pumpAndSettle();
+      return service;
+    }
+
+    testWidgets('vervalste afzender en misleidende link vallen op', (tester) async {
+      await show(
+          tester,
+          raw([
+            'Received: from x by imap.ik; Tue, 1 Dec 2026 10:00:00 +0100',
+            'Authentication-Results: imap.ik; dmarc=fail header.from=bank.nl',
+            'From: Bank <info@bank.nl>',
+            'Reply-To: dief@boef.ru',
+            'Subject: Let op',
+          ], '<a href="https://boef.ru/login">www.bank.nl</a>'));
+      expect(find.text('Mogelijk vervalst'), findsOneWidget);
+      expect(find.textContaining('Antwoorden gaan naar dief@boef.ru'), findsOneWidget);
+      expect(find.textContaining('zegt www.bank.nl, maar hij gaat naar boef.ru'), findsOneWidget);
+    });
+
+    testWidgets('afmelden met één tik na bevestiging', (tester) async {
+      final posted = <Uri>[];
+      await show(
+          tester,
+          raw([
+            'From: Winkel <info@winkel.nl>',
+            'Subject: Actie',
+            'List-Unsubscribe: <mailto:af@winkel.nl>, <https://winkel.nl/u?id=1&utm_source=x>',
+            'List-Unsubscribe-Post: List-Unsubscribe=One-Click',
+          ], '<p>Hoi</p>'),
+          post: (u) async => posted.add(u));
+      await tester.tap(find.text('Afmelden'));
+      await tester.pumpAndSettle();
+      expect(posted, isEmpty);
+      await tester.tap(find.widgetWithText(FilledButton, 'Afmelden'));
+      await tester.pumpAndSettle();
+      expect(posted.single.toString(), 'https://winkel.nl/u?id=1&utm_source=x');
+      expect(find.text('Afmelding verstuurd'), findsOneWidget);
+    });
+
+    testWidgets('ontsleuteld bericht: tekst zichtbaar, afbeeldingen niet vanzelf geladen',
+        (tester) async {
+      final inner = raw(['From: Anna <anna@x.nl>', 'Subject: S'],
+          '<p>Geheime tekst</p><img src="https://x.nl/a.jpg" alt="A">');
+      await show(tester, raw(['From: Anna <anna@x.nl>', 'Subject: S'], 'cijfertekst'),
+          settings: const AppSettings(remoteImages: RemoteImagePolicy.always),
+          pgp: FakePgp(
+              onOpen: (_) =>
+                  PgpOpened(inner, encrypted: true, signature: PgpSignature.valid)));
+      expect(find.textContaining('Geheime tekst', findRichText: true), findsOneWidget);
+      expect(find.text('Versleuteld · handtekening klopt'), findsOneWidget);
+      expect(find.text('Afbeeldingen laden'), findsOneWidget);
+    });
+
+    testWidgets('niet te openen: uitleg in plaats van onzin', (tester) async {
+      await show(tester, raw(['From: Anna <anna@x.nl>', 'Subject: S'], 'cijfertekst'),
+          pgp: FakePgp(onOpen: (_) => throw const PgpException('Geen sleutel')));
+      expect(find.text('Geen sleutel'), findsOneWidget);
+      expect(find.textContaining('cijfertekst', findRichText: true), findsNothing);
+    });
+  });
+
+  testWidgets('afzender dempen vanuit een bericht', (tester) async {
+    final ctrl = SettingsController();
+    final me = account('ik', email: 'ik@test.nl');
+    final m = message(uid: 5);
+    final service = FakeMailService()..put(me, 'INBOX', [m]);
+    await tester.pumpWidget(testApp(
+      MessageScreen(
+          account: me,
+          folder: MailFolder.inbox,
+          folders: standardFolders,
+          header: m,
+          service: service,
+          notificationsSupported: true),
+      settings: ctrl,
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Meer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Geen meldingen van afzender'));
+    await tester.pumpAndSettle();
+    expect(ctrl.value.mutedSenders, {'afzender@voorbeeld.nl'});
+    await tester.tap(find.byTooltip('Meer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Meldingen van afzender aanzetten'));
+    await tester.pumpAndSettle();
+    expect(ctrl.value.mutedSenders, isEmpty);
+  });
+
   group('SettingsScreen', () {
     setUp(() => PackageInfo.setMockInitialValues(
           appName: 'Mail',
@@ -380,6 +590,34 @@ void main() {
       await tester.pumpAndSettle();
       expect(ctrl.value.trustedSenders, isEmpty);
       expect(find.textContaining('Nog geen afzenders'), findsOneWidget);
+    });
+
+    testWidgets('accounts en afzenders uitsluiten van meldingen', (tester) async {
+      final ctrl = await pumpSettings(tester,
+          notifications: true, initial: const AppSettings(notifications: true));
+      await tester.tap(find.text('Meldingen per account'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('notify_a')));
+      await tester.pumpAndSettle();
+      expect(ctrl.value.mutedAccounts, {'a'});
+      await tester.tap(find.text('Sluiten'));
+      await tester.pumpAndSettle();
+      expect(find.text('Uit voor a@test.nl'), findsOneWidget);
+
+      await tester.tap(find.text('Afzenders zonder melding'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('mutedSender')), 'onzin');
+      await tester.tap(find.byTooltip('Toevoegen'));
+      await tester.pumpAndSettle();
+      expect(find.text('Vul een e-mailadres of domein in'), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('mutedSender')), 'winkel.nl');
+      await tester.tap(find.byTooltip('Toevoegen'));
+      await tester.pumpAndSettle();
+      expect(find.text('@winkel.nl'), findsOneWidget);
+      expect((await SettingsController.read()).mutedSenders, {'@winkel.nl'});
+      await tester.tap(find.byTooltip('Verwijderen'));
+      await tester.pumpAndSettle();
+      expect(ctrl.value.mutedSenders, isEmpty);
     });
 
     testWidgets('meldingen alleen zichtbaar waar ondersteund; versie en accounts',

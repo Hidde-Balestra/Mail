@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import 'screens/home_screen.dart';
+import 'services/account_store.dart';
+import 'services/attachment_cache.dart';
 import 'services/notifications.dart';
 import 'services/settings_controller.dart';
 
@@ -8,6 +10,12 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final settings = SettingsController();
   await settings.load();
+  await AttachmentCache.clear();
+  try {
+    await AccountStore().migrateSent();
+  } catch (_) {
+    // Volgende keer opnieuw; de mails blijven tot dan staan waar ze stonden.
+  }
   try {
     await MailNotifications.init();
   } catch (_) {
